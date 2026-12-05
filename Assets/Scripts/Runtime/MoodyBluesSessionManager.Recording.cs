@@ -6,26 +6,6 @@ using UnityEngine.SceneManagement;
 
 namespace MoodyBlues
 {
-    /// <summary>Outcome of <see cref="MoodyBluesSessionManager.SendScene"/>.</summary>
-    public enum SceneSendResult
-    {
-        /// <summary>The backend had no matching export, and this scene was uploaded.</summary>
-        Uploaded,
-
-        /// <summary>The backend already holds an export matching this scene. Nothing was sent.</summary>
-        AlreadyOnServer,
-
-        /// <summary>The check, the export or the upload failed. The console has the reason.</summary>
-        Failed,
-
-        /// <summary>
-        /// The backend needs this scene version, but this run may not export it (runtime export is
-        /// off for this context, or the scene changed too much since Start). Recording carries on;
-        /// the sessions wait on the backend until the version is exported from the MoodyBlues menu.
-        /// </summary>
-        NotExported,
-    }
-
     /// <summary>Outcome of <see cref="MoodyBluesSessionManager.StopRecording"/>.</summary>
     public enum StopResult
     {
@@ -43,13 +23,14 @@ namespace MoodyBlues
     }
 
     /// <summary>
-    /// Recording lifecycle: the public recording API, the start-of-recording snapshot, and scene
-    /// upload. See Spec.md Sections 8.5 and 13.
+    /// Recording lifecycle: the public recording API and the start-of-recording snapshot. See Spec.md
+    /// Sections 8.5 and 13.
     ///
-    /// The scene's ObjectIDs, capture set and scene export live for the whole run of the scene.
-    /// Each StartRecording opens a new backend session on top of them: a fresh handshake, a fresh
+    /// The scene's ObjectIDs and capture set live for the whole run of the scene. Each
+    /// StartRecording opens a new backend session on top of them: a fresh handshake, a fresh
     /// connection, and a snapshot that brings the receiver from the scene's load-time state (what
-    /// the uploaded export describes) to the scene as it is right now.
+    /// the scene export uploaded from the Editor describes) to the scene as it is right now. The
+    /// running game never uploads the scene.
     /// </summary>
     public partial class MoodyBluesSessionManager
     {
@@ -58,9 +39,6 @@ namespace MoodyBlues
         /// connect together). Past this the start fails and nothing is recorded.
         /// </summary>
         public static readonly TimeSpan StartTimeout = TimeSpan.FromSeconds(60);
-
-        /// <summary>Budget for SendScene's check request.</summary>
-        private static readonly TimeSpan SceneCheckTimeout = TimeSpan.FromSeconds(60);
 
         /// <summary>Logs held while a recording is starting. Further logs are dropped.</summary>
         private const int MaxLogsWhileStarting = 256;
@@ -92,12 +70,6 @@ namespace MoodyBlues
         private readonly List<Action> _callsBeforeStart = new();
         private string _sceneId;
         private string _sceneHash;
-        private byte[] _sceneGlb;
-        private int _sceneSkippedMeshes;
-        private bool _sceneKnownOnServer;
-        private bool _warnedNotExported;
-        private Task<SceneSendResult> _sceneSendTask;
-
         /// <summary>
         /// Every object tracked when Start ran, as the scene export describes it. The snapshot
         /// compares the live scene against this, because it is what the backend starts each
@@ -120,32 +92,8 @@ namespace MoodyBlues
         // ---- Public API -------------------------------------------------------------------------
 
         /// <summary>
-        /// Makes sure the backend holds this scene's export, uploading it only if the backend's
-        /// copy is missing or stale. <paramref name="onDone"/> is called on the main thread.
-        /// StartRecording does the same check on its own, so calling this first is optional; it
-        /// is useful for uploading during a loading screen rather than mid-game.
-        /// </summary>
-        public void SendScene(Action<SceneSendResult> onDone = null)
-        {
-            if (_inert)
-            {
-                Debug.LogError("MoodyBluesSessionManager.SendScene: recording is disabled for this scene (see earlier errors).");
-                InvokeCallback(onDone, SceneSendResult.Failed);
-                return;
-            }
-
-            if (!_initialized)
-            {
-                _callsBeforeStart.Add(() => SendScene(onDone));
-                return;
-            }
-
-            AwaitSceneSend(EnsureSceneOnServerAsync(knownUploadUrl: null), onDone);
-        }
-
-        /// <summary>
-        /// Starts a new recording (a new backend session). Returns immediately; the handshake,
-        /// any needed scene upload and the connection happen in the background.
+        /// Starts a new recording (a new backend session). Returns immediately; the handshake
+        /// and the connection happen in the background.
         /// <paramref name="onStarted"/> is called on the main thread with true once the connection
         /// is open, or false if the backend could not be reached within <see cref="StartTimeout"/>,
         /// the start was cancelled by StopRecording, or a recording is already running.
@@ -256,9 +204,9 @@ namespace MoodyBlues
         /// Start's late execution order is what pins that frame down (see the class remarks in
         /// MoodyBluesSessionManager.cs).
         ///
-        /// No export happens here unless the config asks for one on every run (Always Export at
-        /// Runtime). Otherwise, when runtime export is allowed, the scene check starts now and the
-        /// scene is exported only if the backend turns out not to have it.
+        /// The scene hash is the build-time content hash (SceneContentHash) combined with the
+        /// structural hash of the scene as it is now. Nothing is exported or uploaded here: the
+        /// scene reaches the backend from the Editor (see MoodyBluesSceneExport).
         /// </summary>
         private void InitializeRecorder()
         {
@@ -277,23 +225,8 @@ namespace MoodyBlues
             Scene scene = SceneManager.GetActiveScene();
             string structuralHash = SceneHasher.ComputeSceneHash(this);
             string contentHash = SceneContentHash.For(scene);
-            string exportHash = null;
-
-            if (config.AlwaysExportAtRuntime && config.RuntimeExportAllowed && TryExportScene())
-            {
-                // Generated content can differ between runs with identical assets and layout; the
-                // export itself is the only thing that tells them apart.
-                exportHash = SceneHasher.HashBytes(_sceneGlb);
-            }
-
-            _sceneHash = SceneHasher.Combine(contentHash, structuralHash, exportHash);
+            _sceneHash = SceneHasher.Combine(contentHash, structuralHash);
             _initialized = true;
-
-            if (config.RuntimeExportAllowed)
-            {
-                // Concurrent callers (the handshake's own upload path, SendScene) share this check.
-                AwaitSceneSend(EnsureSceneOnServerAsync(knownUploadUrl: null), null);
-            }
 
             RunCallsBeforeStart();
 
@@ -346,6 +279,26 @@ namespace MoodyBlues
             return 0;
         }
 
+        private readonly SessionMetadata _metadata = new SessionMetadata();
+
+        /// <summary>
+        /// Sets a free-form label for the next session (max 100 characters; longer text is truncated
+        /// with a warning, because the server rejects over-long values and would create no session).
+        /// The label is read when the handshake is sent, so call this before <see cref="StartRecording"/>;
+        /// a value set after the handshake applies to the next session, not the running one.
+        /// </summary>
+        public void SetLabel(string label) => _metadata.SetLabel(label);
+
+        /// <summary>
+        /// Adds a tag to the next session (max 20 tags of 40 characters; extra tags are dropped and
+        /// long ones truncated, with a warning). Read when the handshake is sent, so call this before
+        /// <see cref="StartRecording"/>; a tag added after the handshake applies to the next session.
+        /// </summary>
+        public void AddTag(string tag) => _metadata.AddTag(tag);
+
+        /// <summary>Removes all tags set for upcoming sessions. Does not affect a running session.</summary>
+        public void ClearTags() => _metadata.ClearTags();
+
         private async void RunStartAsync(int generation)
         {
             // async void: nothing awaits this, so everything is wrapped.
@@ -357,6 +310,7 @@ namespace MoodyBlues
                     sceneHash = _sceneHash,
                     sessionId = Guid.NewGuid().ToString(),
                 };
+                _metadata.ApplyTo(request);
 
                 HandshakeResponse response = await MoodyBluesHttpClient.HandshakeAsync(
                     _connection, request, _startDeadlineUtc, () => generation != _recordingGeneration);
@@ -369,23 +323,17 @@ namespace MoodyBlues
                     return;
                 }
 
-                Uri webSocketUri;
-                try
+                // The stream token goes to this URL, so it must lead to the server the connection
+                // string names, over the matching secure scheme.
+                if (!_connection.TryValidateServerUrl(response.webSocketUrl, webSocket: true, out Uri webSocketUri, out string urlError))
                 {
-                    webSocketUri = new Uri(response.webSocketUrl);
-                }
-                catch (Exception ex)
-                {
-                    AbandonStart($"MoodyBluesSessionManager: backend returned an invalid webSocketUrl '{response.webSocketUrl}' - {ex.Message}", logAsError: true);
+                    AbandonStart($"MoodyBluesSessionManager: refusing the backend's webSocketUrl, so no recording was started: {urlError}.", logAsError: true);
                     return;
                 }
 
-                BeginStreaming(webSocketUri, response.streamToken);
+                if (response.sceneMissing) WarnSceneMissing();
 
-                if (response.sceneUploadRequired)
-                {
-                    AwaitSceneSend(EnsureSceneOnServerAsync(response.sceneUploadUrl), null);
-                }
+                BeginStreaming(webSocketUri, response.streamToken);
             }
             catch (Exception ex)
             {
@@ -405,6 +353,11 @@ namespace MoodyBlues
             // Everything registered or destroyed since the last tick must be in the capture set
             // before the snapshot walks it.
             DrainPendingMutations();
+            if (_inert) return;
+
+            // The snapshot reads every transform on the main thread, so destroyed ones must be gone
+            // first (the per-tick path leaves that to the diff job).
+            SweepDestroyedTransforms();
             if (_inert) return;
 
             var streamer = new MoodyBluesStreamer(webSocketUri, streamToken, captureHz, config.MessageSizeBytes);
@@ -761,174 +714,16 @@ namespace MoodyBlues
             }
         }
 
-        // ---- Scene upload -----------------------------------------------------------------------
-
         /// <summary>
-        /// Uploads the scene export if the backend lacks it. With <paramref name="knownUploadUrl"/>
-        /// (from a handshake that already said an upload is needed) the check is skipped. Only one
-        /// check/upload runs at a time; concurrent callers share it.
+        /// The server has no copy of this scene version. Recording carries on; the replay waits for
+        /// the upload, which only the Editor can do.
         /// </summary>
-        private async Task<SceneSendResult> EnsureSceneOnServerAsync(string knownUploadUrl)
+        private void WarnSceneMissing()
         {
-            if (_sceneKnownOnServer) return SceneSendResult.AlreadyOnServer;
-            if (_sceneSendTask != null) return await _sceneSendTask;
-
-            _sceneSendTask = CheckAndUploadSceneAsync(knownUploadUrl);
-            try
-            {
-                return await _sceneSendTask;
-            }
-            finally
-            {
-                _sceneSendTask = null;
-            }
-        }
-
-        private async Task<SceneSendResult> CheckAndUploadSceneAsync(string uploadUrl)
-        {
-            if (string.IsNullOrEmpty(uploadUrl))
-            {
-                var request = new SceneCheckRequest
-                {
-                    sceneId = _sceneId,
-                    sceneHash = _sceneHash,
-                };
-
-                SceneCheckResponse response = await MoodyBluesHttpClient.CheckSceneAsync(
-                    _connection, request, DateTime.UtcNow + SceneCheckTimeout);
-                if (response == null) return SceneSendResult.Failed;
-
-                if (!response.sceneUploadRequired)
-                {
-                    MarkSceneOnServer();
-                    return SceneSendResult.AlreadyOnServer;
-                }
-
-                uploadUrl = response.sceneUploadUrl;
-            }
-
-            if (_sceneGlb == null && !TryExportForUpload()) return SceneSendResult.NotExported;
-            if (_sceneGlb == null) return SceneSendResult.Failed; // the export threw; already logged
-
-            if (!await MoodyBluesHttpClient.UploadSceneAsync(uploadUrl, _connection.IngestKey, _sceneGlb, _sceneSkippedMeshes)) return SceneSendResult.Failed;
-
-            MarkSceneOnServer();
-            return SceneSendResult.Uploaded;
-        }
-
-        /// <summary>
-        /// Called when the backend turns out to need this scene version and nothing has been
-        /// exported yet. Exports the scene as it was at Start, if this run is allowed to.
-        /// Returns false (after a warning) if it may not export; true otherwise, even if the export
-        /// itself failed.
-        /// </summary>
-        private bool TryExportForUpload()
-        {
-            if (!config.RuntimeExportAllowed)
-            {
-                WarnNotExported(Application.isEditor && config.ExportSceneOnRuntimeStart
-                    ? "runtime export is off in Play mode (Export Scene from Editor is unticked on the config)"
-                    : "Export Scene on Runtime Start is off on the config");
-                return false;
-            }
-
-            if (HasStructureChangedSinceStart(out string change))
-            {
-                WarnNotExported($"the scene has changed since Start ({change}), so it can no longer be exported as it loaded");
-                return false;
-            }
-
-            TryExportScene();
-            return true;
-        }
-
-        private void WarnNotExported(string reason)
-        {
-            if (_warnedNotExported) return;
-            _warnedNotExported = true;
             Debug.LogWarning(
-                $"MoodyBluesSessionManager: the backend does not have this version of scene '{SceneManager.GetActiveScene().name}', " +
-                $"and it was not exported because {reason}. Recording continues; its sessions wait on the backend " +
-                "until the version is exported with MoodyBlues > Export This Scene (or a build).");
-        }
-
-        /// <summary>
-        /// Exports the scene's load-time objects with their load-time pose and visibility, into
-        /// _sceneGlb. Objects spawned since Start are left out. Poses and visibility can be
-        /// rewritten in the export; structure cannot, which is why TryExportForUpload checks it.
-        /// </summary>
-        private bool TryExportScene()
-        {
-            var ids = new Dictionary<Transform, ushort>(_loadOrder.Length);
-            var overrides = new Dictionary<ushort, ExportNodeState>(_loadOrder.Length);
-            foreach (ushort id in _loadOrder)
-            {
-                if (!TryGetTransform(id, out Transform t)) continue;
-
-                ids[t] = id;
-                LoadState load = _loadStates[id];
-                overrides[id] = new ExportNodeState(
-                    load.Pose.LastSentPosition, load.Pose.LastSentRotation, load.Pose.LastSentScale, load.ActiveSelf);
-            }
-
-            try
-            {
-                _sceneGlb = SceneGltfExporter.Export(SceneManager.GetActiveScene(), ids, overrides, out _sceneSkippedMeshes);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                Debug.LogError($"MoodyBluesSessionManager: scene export failed, so the scene cannot be uploaded - {ex}");
-                _sceneGlb = null;
-                return false;
-            }
-        }
-
-        /// <summary>True if a load-time object has been destroyed or reparented since Start.</summary>
-        private bool HasStructureChangedSinceStart(out string change)
-        {
-            foreach (ushort id in _loadOrder)
-            {
-                if (!TryGetTransform(id, out Transform t))
-                {
-                    change = $"ObjectID {id} was destroyed";
-                    return true;
-                }
-
-                if (t.parent != _loadStates[id].Parent)
-                {
-                    change = $"'{t.name}' was reparented";
-                    return true;
-                }
-            }
-
-            change = null;
-            return false;
-        }
-
-        private void MarkSceneOnServer()
-        {
-            _sceneKnownOnServer = true;
-
-            // The export can be tens of megabytes, which matters on a headset. Once the backend
-            // has it, it is no longer needed.
-            _sceneGlb = null;
-        }
-
-        private static async void AwaitSceneSend(Task<SceneSendResult> sending, Action<SceneSendResult> onDone)
-        {
-            SceneSendResult result;
-            try
-            {
-                result = await sending;
-            }
-            catch (Exception ex)
-            {
-                Debug.LogError($"MoodyBluesSessionManager: scene send failed unexpectedly - {ex}");
-                result = SceneSendResult.Failed;
-            }
-
-            InvokeCallback(onDone, result);
+                $"MoodyBluesSessionManager: the server has no copy of this version of scene '{SceneManager.GetActiveScene().name}'. " +
+                "Upload it from the Unity Editor (MoodyBlues > Upload Pending Exports, or build with the upload key configured). " +
+                "This recording is kept and replays once the scene arrives.");
         }
 
         private static async void AwaitStop(Task<bool> ending, Action<StopResult> onDone)

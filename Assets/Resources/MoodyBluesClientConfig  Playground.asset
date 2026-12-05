@@ -16,9 +16,6 @@ MonoBehaviour:
   recordingMode: 1
   messageSize: 32
   exportSceneOnBuild: 1
-  exportSceneOnRuntimeStart: 1
-  alwaysExportAtRuntime: 0
-  exportSceneFromEditor: 1
   positionRange: 500
   scaleMin: -1
   scaleMax: 10

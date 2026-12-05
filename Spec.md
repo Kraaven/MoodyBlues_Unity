@@ -24,8 +24,10 @@ Implementing files:
   `MoodyBluesMaintenanceSystem`, `MoodyBluesRuntimeManager`, `MoodyBluesLog`, `SceneWalk`,
   `TransformDiffJob`, `TransformTracking`.
 - `Assets/Scripts/Handshake/` (`MoodyBluesHttpClient`, `HandshakeContracts`, `SceneHasher`,
-  `SceneContentHash`, `SceneIdentity`) and `Assets/Scripts/SceneExport/` (`SceneGltfExporter`,
-  `ObjectIdExportPlugin`) for Section 13.
+  `SceneContentHash`, `SceneIdentity`) and, Editor only, `Assets/Scripts/Editor/`
+  (`MoodyBluesUploadClient`, `MoodyBluesUploadKey`, `MoodyBluesSceneExport`) and
+  `Assets/Scripts/Editor/SceneExport/` (`SceneGltfExporter`, `ObjectIdExportPlugin`) for
+  Section 13.
 
 **If you change the wire format, update this file in the same change.** The constants in
 Section 12 are copied from the source; if they disagree with the code, the code is right and
@@ -893,7 +895,7 @@ outside it cannot be recorded correctly and are reported in `HardClamps`.
 | Capture rate | 40 Hz, configurable | `MoodyBluesSessionManager.DefaultCaptureHz` |
 | Keepalive interval | 5 s real time | `MoodyBluesMaintenanceSystem.KeepAliveIntervalSeconds` |
 | Start timeout (handshake + connect) | 60 s | `MoodyBluesSessionManager.StartTimeout` |
-| Handshake / scene check retry backoff | 1s / 2s / 4s / 8s, then 8s, until the deadline | `MoodyBluesHttpClient.BackoffMillis` (private) |
+| Handshake retry backoff | 1s / 2s / 4s / 8s, then 8s, until the deadline | `MoodyBluesHttpClient.BackoffMillis` (private) |
 | Connect / reconnect backoff | 1s / 2s / 4s / 8s | `MoodyBluesMaintenanceSystem.ReconnectBackoffMillis` (private) |
 | Close handshake timeout (synchronous stop) | 2 s | `MoodyBluesMaintenanceSystem.CloseTimeout` (private) |
 | Stop timeout (`StopRecording`) | 10 s | `MoodyBluesMaintenanceSystem.AsyncStopTimeout` (private) |
@@ -911,16 +913,17 @@ frame rate.
 
 ## 13. Handshake and scene export
 
-Each recording (Section 8.5) starts with an HTTP handshake that returns its WebSocket URL and says
-whether the backend needs a fresh scene export. The scene can also be checked and uploaded on its
-own, ahead of any recording (Section 13.5).
+Each recording (Section 8.5) starts with an HTTP handshake, made with the project's **record key**,
+that returns its WebSocket URL and says whether the backend lacks this scene version. The running
+game never exports or uploads a scene: that is done from the Unity Editor with the **upload key**
+(Sections 13.3 and 13.5).
 
 ### 13.1 Handshake
 
 Sequence: `MoodyBluesSessionManager.Awake` walks the scene and assigns ObjectIDs (no network
 access). `Start` records every tracked object's load-time state and computes the scene hash
-(Section 13.2) in the same frame. It does not export the scene, except with *Always Export at
-Runtime* (Section 13.3). Each `StartRecording` then sends the request below.
+(Section 13.2) in the same frame. It does not export the scene. Each `StartRecording` then
+sends the request below.
 
 The component runs at `[DefaultExecutionOrder(1000)]`, which pins both moments: the walk sees the
 scene after every other `Awake`, and `Start` samples transforms after every other `Start`.
@@ -928,7 +931,7 @@ scene after every other `Awake`, and `Start` samples transforms after every othe
 ```
 POST {BackendBaseUrl}/handshake
 Content-Type: application/json
-X-MoodyBlues-Ingest-Key: mbk_...
+X-MoodyBlues-Ingest-Key: mbr_...
 
 {
   "sceneId":     "string",   // Unity's scene-asset GUID, 32 lowercase hex chars
@@ -940,33 +943,59 @@ X-MoodyBlues-Ingest-Key: mbk_...
 ```
 200 OK
 {
-  "webSocketUrl":        "ws://host:port/stream",    // opaque to the client
-  "streamToken":         "string",                   // sent as a header on the upgrade (Section 2)
-  "sceneUploadRequired": true,
-  "sceneUploadUrl":      "http://host:port/path..."  // only when sceneUploadRequired
+  "webSocketUrl": "wss://host:port/stream",  // must match the connection string's host and port
+  "streamToken":  "string",                  // sent as a header on the upgrade (Section 2)
+  "sceneMissing": false                      // true: the server has no copy of this scene version
 }
 ```
 
-**Connection.** The base URL and the ingest key come from one **connection string**, set once
-for the whole Unity project in *MoodyBlues > Settings* (Project Settings > MoodyBlues), stored in
-`Assets/Resources/MoodyBluesProjectSettings.asset` and loaded from Resources at runtime, so
-builds carry it. It is copied from the project's page in the dashboard and has the form
+`sceneMissing: true` does not stop the recording. The client logs one warning per session (upload
+the scene from the Editor with *MoodyBlues > Upload Pending Exports*, or build with the upload key
+configured), keeps recording, and the session replays once the version arrives.
+
+Refusals, none of which the client retries: `401` (key unknown or rotated), `403` (recording is
+paused for the project, or the key is not a record key), `429` (the project's concurrent-session
+or per-day session quota is reached), `507` (the project's storage is full). Each is logged with
+what to do about it.
+
+**Connection.** The base URL and the record key come from one **record connection string**, set
+once for the whole Unity project in *MoodyBlues > Settings* (Project Settings > MoodyBlues),
+stored in `Assets/Resources/MoodyBluesProjectSettings.asset` (field `recordConnectionString`) and
+loaded from Resources at runtime, so builds carry it. It is copied from the project's page in the
+dashboard and has the form
 
 ```
-https://mbk_<key>@host[:port][/path]
+https://mbr_<key>@host[:port][/path]
 ```
 
 The client splits it: `https://host[:port][/path]` is the base URL, and the user part
-(`mbk_...`) is the ingest key. The URL with the key in it is never requested. Without a valid
+(`mbr_...`) is the record key. The URL with the key in it is never requested. Without a valid
 connection string the recorder stays inert (no scene walk, no backend calls) and logs one
-warning. *Test Connection* checks it (Section 13.6).
+warning. A connection string with the other kind of key (`mbu_`) is rejected with a message
+saying so. *Test Connection* checks it (Section 13.6).
 
-**Ingest key.** Every backend call carries the key in `X-MoodyBlues-Ingest-Key`, and the key
-alone identifies the project: no developer ID is sent. The backend stores its SHA-256 (indexed,
-unique) for the lookup and an encrypted copy so the dashboard can show the connection string at
-any time. It allows uploads only, never reads. It ships inside builds, so anyone holding a build
-can extract it; rotating it in the dashboard locks out every build that has the old key. A wrong
-or missing key gets 401, which the client does not retry.
+**Transport safety.** `http://` connection strings are refused unless the host is `localhost`,
+`127.0.0.1` or `::1`. The key and the stream token are only ever sent to the connection string's
+own scheme, host and port: a `webSocketUrl` or `sceneUploadUrl` returned by the server is checked
+first (host and port equal to the base URL's; `wss` for an `https` base, `ws` only for the allowed
+local `http` case; no credentials in the URL) and refused, with a log, if it does not match.
+
+**Keys.** Each project has two keys, both `prefix + 256 random bits (base64url)`, both sent in the
+`X-MoodyBlues-Ingest-Key` header; the header name is shared, the endpoint decides which kind it
+accepts, and a valid key of the wrong kind gets 403 naming the kind it needs. The backend stores
+SHA-256 of each (indexed, unique) for the lookup and an encrypted copy so the dashboard can show
+the connection strings.
+
+| Key | Prefix | Lives in | Allows |
+|---|---|---|---|
+| Record | `mbr_` | `MoodyBluesProjectSettings.asset`; ships in builds; fine to commit | `POST /handshake`, the stream, `GET /connection` |
+| Upload | `mbu_` | Editor only: env `MOODYBLUES_UPLOAD_KEY` if set, else `UserSettings/MoodyBluesUploadKey.txt` (outside `Assets/`, excluded by Unity's `.gitignore`); never in a build | `POST /scenes/check`, `POST /scenes/{sceneId}`, `GET /connection` |
+
+The record key ships inside builds, so anyone holding a build can extract it and start recordings
+(within the project's quotas); it cannot read anything or upload scenes. Rotating it in the
+dashboard locks out every build that has the old key. The upload key can replace the scenes
+replays use, which is why it never leaves developer machines and CI. A wrong or missing key gets
+401, which the client does not retry.
 
 **Scene config.** The scene's `MoodyBluesClientConfig` asset, on its `MoodyBluesSessionManager`,
 is optional. It carries the recording mode, scene export settings, the tunable quantization
@@ -974,20 +1003,20 @@ ranges and a master `recordingEnabled` switch; without one the defaults apply. `
 resolved via `AssetDatabase` in the Editor, or read from the build-time scene-identity holder in a
 Player.
 
-On HTTP failure the client retries with 1s/2s/4s/8s backoff (then every 8s) until the 60 s start
-timeout. A 4xx response other than 408 or 429 is not retried, since the request itself is wrong.
+On network failure, 408 or 5xx (except 507) the client retries with 1s/2s/4s/8s backoff (then every
+8s) until the 60 s start timeout. Every other 4xx, and 507, is final and is not retried: the
+request is wrong, or the server has said no.
 
 ### 13.2 Scene hash
 
 The hash answers one question: "is the export the backend holds valid for this scene?" It is
-computed without exporting anything, and combines up to three parts plus the export format version
+computed without exporting anything, and combines two parts plus the export format version
 (`SceneHasher.Combine`):
 
 ```
 sceneHash = SHA-256( "format:" + ExportFormatVersion + "\n" +
                      "content:" + contentHash + "\n" +
-                     "structure:" + structuralHash + "\n" +
-                     "export:" + exportHash )            lowercase hex
+                     "structure:" + structuralHash )     lowercase hex
 ```
 
 **Export format version** (`SceneHasher.ExportFormatVersion`, now 2). A constant describing what the
@@ -1021,38 +1050,31 @@ that cannot be resolved leave their 40-byte transform slot zeroed rather than sh
 field. At runtime it is sampled in `Start`, after every other `Awake` and `Start`; the editor
 export samples the scene as saved, with the template library built. **A script that creates,
 destroys or moves objects in `Awake` or `Start` therefore makes the running scene hash differ
-from the editor export**, and such scenes need runtime export.
+from the editor export**, and the handshake then reports `sceneMissing`. Keep such changes out of
+load-time scene setup.
 
-**Export hash.** SHA-256 of the exported `.glb`, used only with *Always Export at Runtime*, for
-scenes whose meshes or materials are generated by code and can differ between runs with identical
-assets. Empty otherwise.
+The Editor export computes the hash from the saved scene the same way (the content hash from
+`SceneContentHashEditor`, the structural hash from the same walk), so an uploaded export is the one
+a build's handshake asks for.
 
 ### 13.3 Scene export (glTF)
 
-`SceneGltfExporter` writes the scene as a self-contained `.glb`. There are three ways an export
-reaches the backend, chosen per scene on its config:
+`SceneGltfExporter` writes the scene as a self-contained `.glb`. It runs only in the Unity Editor
+(it lives in the `MoodyBlues.EditorTools` assembly, so UnityGLTF is not part of builds), in two
+ways:
 
-- **Export Scene on Build** (default on). Before a Player build, the Editor opens each recorded
-  scene in the build, builds the prefab template library exactly as
+- **Export Scene on Build** (default on, per scene config). Before a Player build, the Editor opens
+  each recorded scene in the build, builds the prefab template library exactly as
   `MoodyBluesRuntimeManager.Awake` does, assigns IDs with the same walk, exports, deletes the
   templates and restores the scenes that were open. The export is saved under
-  `Library/MoodyBlues/Exports/` and uploaded if the backend lacks that version. A failure only
-  warns; saved exports can be retried with *MoodyBlues > Upload Pending Exports*.
-- **Export Scene on Runtime Start.** If the backend lacks the version, the running game exports
-  and uploads it. Needs Read/Write on the scene's models (*MoodyBlues > Make Scene Meshes
-  Readable*, also run before builds). In Editor Play mode only with *Export Scene from Editor*.
-  The check starts in `Start`, and the export happens only once the backend says it is needed, so
-  objects may have moved by then: the export writes every object's `Start` pose and visibility,
-  and leaves out objects spawned since. If an object present at `Start` was destroyed or
-  reparented in the meantime, the client does not export (the result could not describe the
-  scene as it loaded) and logs a warning instead.
-- **Always Export at Runtime** (under the previous setting). Exports in `Start` on every run and
-  folds the export into the hash (Section 13.2).
-- **By hand**, *MoodyBlues > Export This Scene / Export All Scenes*, same steps as the
-  build.
+  `Library/MoodyBlues/Exports/` and uploaded, with the upload key, if the backend lacks that
+  version. A failure only warns, and the build always continues. If the upload key is not set the
+  exports are saved and a warning says how to set it; *MoodyBlues > Upload Pending Exports* sends
+  them once it is. A build made with an empty record connection string also warns.
+- **By hand**, *MoodyBlues > Export This Scene / Export All Scenes*, same steps as the build.
 
-If the backend lacks the version and this run may not export it, **recording carries on**: the
-backend keeps those sessions waiting until that version is uploaded, then compiles them.
+If the backend lacks the version, **recording carries on**: the backend keeps those sessions
+waiting until that version is uploaded, then compiles them.
 
 Export rules:
 
@@ -1074,8 +1096,7 @@ Export rules:
     first, then by `Camera.depth` ascending, then by ObjectID ascending (several `MainCamera`s are
     ordered among themselves the same way); `tag` (string) is the GameObject's tag (`MainCamera`,
     `Untagged`, ...).
-  - `static` (bool, only when true, **Editor exports only**) -- the GameObject has the Contribute GI
-    static flag. The flag does not exist in a Player, so runtime exports never carry it;
+  - `static` (bool, only when true) -- the GameObject has the Contribute GI static flag;
   - `lightmap` (object, only on nodes whose `MeshRenderer` is lightmapped) -- `index` (int) is the
     index into `MOODYBLUES_scene.lightmaps` (equal to Unity's lightmap index); `scaleOffset`
     `[sx, sy, ox, oy]` is in **glTF UV space**: `lightmapUV = TEXCOORD_1 * (sx, sy) + (ox, oy)`.
@@ -1083,7 +1104,7 @@ Export rules:
     `renderer.lightmapScaleOffset = (x, y, z, w)`: `sx = x, sy = y, ox = z, oy = 1 - y - w`. The
     lightmap image is stored top row first like every glTF image and is not flipped;
   - `lightBake` (`"realtime"`, `"mixed"` or `"baked"`, only on nodes with a Light) -- from
-    `Light.bakingOutput.lightmapBakeType` (works in a Player; `"realtime"` when unknown).
+    `Light.bakingOutput.lightmapBakeType` (`"realtime"` when unknown).
 - **Root extension `MOODYBLUES_scene`** (listed in `extensionsUsed`, never in `extensionsRequired`, so
   other glTF viewers ignore it). It describes the scene's lighting for a viewer that wants to look
   like the game. All colours are **linear** RGB `[r, g, b]`.
@@ -1118,14 +1139,13 @@ Export rules:
   - `sun`: ObjectID of `RenderSettings.sun`, null if none or not exported. Its direction is the
     node's world -Z (the node has `invertLook`, like every light).
   - `lighting.mixedMode`: the mixed lighting mode the scene was baked with, read from the first baked
-    Mixed light in the scene (`Light.bakingOutput.mixedLightingMode`, available in a Player). With no
-    such light: null if the scene has no lightmaps, else the Editor's `LightingSettings` mode (a
-    Player has no other source and writes null).
+    Mixed light in the scene (`Light.bakingOutput.mixedLightingMode`). With no such light: null if the
+    scene has no lightmaps, else the Editor's `LightingSettings` mode.
   - `post`: present only in a URP project whose active pipeline is URP. Built from the default
     volume profiles and the scene's enabled, global Volumes (higher priority wins; local volumes
     are ignored): `Tonemapping.mode`, `ColorAdjustments.postExposure` (EV) and `Bloom` (null when
     inactive or zero intensity; `threshold` as authored, `tint` linear). The URP dependency is
-    optional: `MoodyBlues.asmdef` defines `MOODYBLUES_URP` when `com.unity.render-pipelines.universal`
+    optional: `MoodyBlues.EditorTools.asmdef` defines `MOODYBLUES_URP` when `com.unity.render-pipelines.universal`
     is installed.
   - `lightmaps`: one entry per `LightmapSettings.lightmaps[i]` (array index == Unity lightmap
     index); `texture` is null if Unity has no colour lightmap in that slot. The image is a lossless
@@ -1139,29 +1159,28 @@ Export rules:
     Directional lightmaps and shadowmasks are not exported.
 - UnityGLTF inserts an extra node (`<name>-flipped`) between a Camera or Light node and its
   children. It has no extras.
-- Meshes that cannot be exported are left off their node and counted: in a Player, meshes without
-  Read/Write; at runtime, statically batched renderers (their mesh is the whole combined batch).
-  The count goes to the backend in the `X-MoodyBlues-Skipped-Meshes` header. Editor exports
-  read every mesh and are never batched.
 - Mesh compression: UnityGLTF's `KHR_draco_mesh_compression` support is import-only, so the `.glb`
   is uncompressed at the mesh level. The upload is gzipped instead.
 - Skinned meshes: UnityGLTF writes a glTF skin for a `SkinnedMeshRenderer` when every one of its
   bones is exported, which the walk guarantees (bones are ordinary Transforms with ObjectIDs, and
   are recorded like any other object). Models imported with *Optimize Game Objects* have no bone
   Transforms, so they export and replay in bind pose; *Validate Scenes* warns about them.
-- Saved editor exports hold only the scene, its hash and the GLB. Uploading uses the project's
-  connection at upload time, so exports saved before the project was connected, or before the key
-  was rotated, still go through.
+- Saved editor exports hold only the scene, its hash and the GLB. Uploading uses the upload key
+  at upload time, so exports saved before the key was set or rotated still go through.
+- The server rejects a `.glb` whose JSON chunk has any `buffers[].uri` or `images[].uri` that is not
+  a `data:` URI (400). The exporter embeds everything in the binary chunk or as data URIs.
 
 ```
 POST {sceneUploadUrl}
 Content-Type: model/gltf-binary
 Content-Encoding: gzip
-X-MoodyBlues-Ingest-Key: mbk_...
-X-MoodyBlues-Skipped-Meshes: 3        (only when non-zero)
+X-MoodyBlues-Ingest-Key: mbu_...
 
 <gzip-compressed .glb bytes>
 ```
+
+`sceneUploadUrl` comes from the scene check (Section 13.5) and is validated before the key is sent
+(Section 13.1, Transport safety).
 
 ### 13.4 Coordinate spaces
 
@@ -1181,13 +1200,13 @@ component flips, then post-multiplying by `(0, 1, 0, 0)` for `invertLook` nodes)
 
 ### 13.5 Scene check
 
-`MoodyBluesSessionManager.SendScene` makes sure the backend holds this scene revision without
-starting a recording, for example during a loading screen:
+The Editor asks whether the backend holds this scene version before uploading, with the upload key
+(`MoodyBluesUploadClient.CheckSceneAsync`). Nothing at runtime calls it.
 
 ```
 POST {BackendBaseUrl}/scenes/check
 Content-Type: application/json
-X-MoodyBlues-Ingest-Key: mbk_...
+X-MoodyBlues-Ingest-Key: mbu_...
 
 { "sceneId": "string", "sceneHash": "string" }
 ```
@@ -1196,34 +1215,32 @@ X-MoodyBlues-Ingest-Key: mbk_...
 200 OK
 {
   "sceneUploadRequired": true,
-  "sceneUploadUrl":      "http://host:port/path..."  // only when sceneUploadRequired
+  "sceneUploadUrl":      "https://host:port/path..."  // only when sceneUploadRequired
 }
 ```
 
-Same validation, ingest key and rate limit as `/handshake`. The client uploads
-(Section 13.3) only when `sceneUploadRequired` is true, and its callback reports `Uploaded`,
-`AlreadyOnServer`, `NotExported` (the backend needs the version but this run may not export it)
-or `Failed`. At most one check or upload runs at a time, and once the backend has confirmed it
-holds the scene the in-memory export is released.
+The Editor uploads (Section 13.3) only when `sceneUploadRequired` is true, then deletes its saved
+copy of the export. Failures keep the saved export for *Upload Pending Exports*.
 
 ### 13.6 Connection test
 
-*MoodyBlues > Test Connection* and the button in *MoodyBlues > Settings* send one request, with no
-retries and a 15 s timeout:
+*MoodyBlues > Test Connection* and the button in *MoodyBlues > Settings* test the record key and the
+upload key, each with one request, no retries and a 15 s timeout:
 
 ```
 GET {BackendBaseUrl}/connection
-X-MoodyBlues-Ingest-Key: mbk_...
+X-MoodyBlues-Ingest-Key: mbr_... or mbu_...
 ```
 
 ```
 200 OK
-{ "projectName": "string" }
+{ "projectName": "string", "keyKind": "record" | "upload" }
 ```
 
-401 means the key is missing, wrong or rotated. Any other answer (404 from something that is not
-a MoodyBlues server, a network error) is reported as it is. The editor shows the result; nothing
-else depends on it.
+Both keys are accepted by this endpoint. The Editor reports a `keyKind` that is not the kind it
+expected, 401 (missing, wrong or rotated key), 403 (for example a paused project) and any other
+answer (404 from something that is not a MoodyBlues server, a network error) as they are, one
+line per key. Nothing else depends on the result.
 
 ---
 

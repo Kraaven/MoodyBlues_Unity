@@ -461,9 +461,11 @@ namespace MoodyBlues
         /// The only place application data is sent. Re-entrant calls set a flag instead of
         /// starting a second pump, because ClientWebSocket forbids overlapping sends.
         /// </summary>
-        private async void PumpSendsAsync()
+        private void PumpSendsAsync()
         {
-            // async void: fire-and-forget from a MonoBehaviour callback, so everything is wrapped.
+            // Guards live in this non-async wrapper on purpose: an async method allocates its
+            // state machine up front in Debug builds, and these early-outs are what the capture
+            // tick hits every time while the socket is down or already busy.
             if (_sendPumpRunning)
             {
                 _sendRequested = true;
@@ -472,6 +474,12 @@ namespace MoodyBlues
 
             if (!IsConnected || _shuttingDown) return;
 
+            RunSendPump();
+        }
+
+        // async void: fire-and-forget from a MonoBehaviour callback, so everything is wrapped.
+        private async void RunSendPump()
+        {
             _sendPumpRunning = true;
             try
             {

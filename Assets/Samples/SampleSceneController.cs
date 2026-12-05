@@ -4,12 +4,11 @@ using UnityEngine;
 namespace MoodyBlues.Samples
 {
     /// <summary>
-    /// Drives the sample scene with Custom Recording Control: uploads the scene if the backend
-    /// needs it, then starts recording and the scene's motion (cubes and ball spawner), and stops
-    /// the recording after <see cref="recordingDurationSeconds"/>.
+    /// Drives the sample scene with Custom Recording Control: starts recording and the scene's
+    /// motion (cubes and ball spawner), and stops the recording after <see cref="recordingDurationSeconds"/>.
     ///
-    /// The cubes and the spawner are paused in Awake and only enabled once the scene send has
-    /// finished, so their Start (which begins their coroutines) runs at that point.
+    /// The cubes and the spawner are paused in Awake and only enabled once the recording has been
+    /// started, so their Start (which begins their coroutines) runs at that point.
     /// </summary>
     public class SampleSceneController : MonoBehaviour
     {
@@ -39,16 +38,7 @@ namespace MoodyBlues.Samples
                 return;
             }
 
-            session.SendScene(OnSceneSent);
-        }
-
-        private void OnSceneSent(SceneSendResult result)
-        {
-            Debug.Log($"SampleSceneController: scene send finished ({result}).");
-
-            MoodyBluesSessionManager session = MoodyBluesSessionManager.Instance;
-            if (session != null) session.StartRecording(OnRecordingStarted);
-
+            session.StartRecording(OnRecordingStarted);
             SetMotionEnabled(true);
         }
 

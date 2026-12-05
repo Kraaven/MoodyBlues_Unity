@@ -3,29 +3,15 @@
     "rootNamespace": "MoodyBlues",
     "references": [
         "Unity.Burst",
-        "Unity.Collections",
-        "UnityGLTFScripts",
-        "GLTFSerialization",
-        "UnityGLTF.Plugins",
-        "UnityGLTF.Helpers",
-        "Unity.RenderPipelines.Core.Runtime",
-        "Unity.RenderPipelines.Universal.Runtime"
+        "Unity.Collections"
     ],
     "includePlatforms": [],
     "excludePlatforms": [],
     "allowUnsafeCode": false,
-    "overrideReferences": true,
-    "precompiledReferences": [
-        "Newtonsoft.Json.dll"
-    ],
+    "overrideReferences": false,
+    "precompiledReferences": [],
     "autoReferenced": true,
     "defineConstraints": [],
-    "versionDefines": [
-        {
-            "name": "com.unity.render-pipelines.universal",
-            "expression": "",
-            "define": "MOODYBLUES_URP"
-        }
-    ],
+    "versionDefines": [],
     "noEngineReferences": false
 }

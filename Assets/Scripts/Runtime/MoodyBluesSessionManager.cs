@@ -5,6 +5,8 @@ using UnityEngine;
 using UnityEngine.Jobs;
 using UnityEngine.SceneManagement;
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("MoodyBlues.Tests.EditMode")]
+
 namespace MoodyBlues
 {
     /// <summary>
@@ -88,6 +90,9 @@ namespace MoodyBlues
         private NativeList<TrackedState> _states;
         private NativeList<ushort> _objectIds;
         private NativeList<SampledTransform> _sampled;
+
+        // Single flag the diff job raises when it meets a destroyed transform (see TransformDiffJob).
+        private NativeArray<int> _anyInvalid;
         private readonly Dictionary<ushort, int> _indexById = new();
 
         // ---- Deferred mutation ----------------------------------------------------------------
@@ -171,7 +176,7 @@ namespace MoodyBlues
                 return;
             }
 
-            if (!MoodyBluesProjectSettings.TryGetConnection(out _connection, out string connectionError))
+            if (!MoodyBluesProjectSettings.TryGetRecordConnection(out _connection, out string connectionError))
             {
                 Debug.LogWarning($"MoodyBluesSessionManager on '{name}': {connectionError} This scene is not recorded.");
                 _inert = true;
@@ -187,6 +192,7 @@ namespace MoodyBlues
             _states = new NativeList<TrackedState>(InitialCapacity, Allocator.Persistent);
             _objectIds = new NativeList<ushort>(InitialCapacity, Allocator.Persistent);
             _sampled = new NativeList<SampledTransform>(InitialCapacity, Allocator.Persistent);
+            _anyInvalid = new NativeArray<int>(1, Allocator.Persistent);
 
             // Runs after MoodyBluesRuntimeManager's Awake (DefaultExecutionOrder -1000), so its
             // PrefabInstanceLibrary templates are already in the hierarchy and get picked up here
@@ -243,6 +249,28 @@ namespace MoodyBlues
             CaptureTick();
         }
 
+        /// <summary>
+        /// Test seam: builds the capture set over <paramref name="targets"/> and attaches
+        /// <paramref name="streamer"/>, without Awake's project-settings, scene-walk and handshake
+        /// requirements. Everything is dropped again by OnDestroy.
+        /// </summary>
+        internal void InitializeCaptureSetForTests(MoodyBluesStreamer streamer, IReadOnlyList<Transform> targets)
+        {
+            DisposeCaptureSet();
+            _transforms = new TransformAccessArray(InitialCapacity);
+            _states = new NativeList<TrackedState>(InitialCapacity, Allocator.Persistent);
+            _objectIds = new NativeList<ushort>(InitialCapacity, Allocator.Persistent);
+            _sampled = new NativeList<SampledTransform>(InitialCapacity, Allocator.Persistent);
+            _anyInvalid = new NativeArray<int>(1, Allocator.Persistent);
+
+            _inert = false;
+            DataStreamer = streamer;
+            foreach (Transform t in targets) RegisterTransform(t);
+            DrainPendingMutations();
+        }
+
+        internal void CaptureTickForTests() => CaptureTick();
+
         private void CaptureTick()
         {
             // Drains even when nothing is recording: otherwise the pending queue would grow until
@@ -263,7 +291,15 @@ namespace MoodyBlues
                     "to recover from dropped events.");
             }
 
-            RunDiffJob();
+            if (RunDiffJob())
+            {
+                // The job met a destroyed transform. Sweep, then sample again: removal swap-backs
+                // the capture arrays, so the indices the first pass wrote are stale. Rare enough
+                // (raw Destroy() on a tracked object) that the second pass is irrelevant.
+                SweepDestroyedTransforms();
+                if (_inert || _transforms.length == 0) return;
+                RunDiffJob();
+            }
 
             SerializeChangedTransforms();
             DataStreamer.FlushIfFull();
@@ -318,18 +354,23 @@ namespace MoodyBlues
         }
 #endif
 
-        private void RunDiffJob()
+        /// <summary>Returns true if the job found a destroyed transform in the capture set.</summary>
+        private bool RunDiffJob()
         {
+            _anyInvalid[0] = 0;
+
             var job = new TransformDiffJob
             {
                 States = _states.AsArray(),
                 Sampled = _sampled.AsArray(),
                 Gate = Serializer.ChangeGate,
+                AnyInvalid = _anyInvalid,
             };
 
             // Scheduled and completed within this tick: no user code can run in between, so the
             // capture arrays cannot be mutated underneath the job.
             job.ScheduleReadOnly(_transforms, DiffJobBatchSize).Complete();
+            return _anyInvalid[0] != 0;
         }
 
         private void SerializeChangedTransforms()
@@ -413,8 +454,13 @@ namespace MoodyBlues
                 _pendingUnregistrations.Clear();
             }
 
-            SweepDestroyedTransforms();
+            if (!CaptureArraysAligned()) return;
 
+            ResizeSampledToCaptureSet();
+        }
+
+        private void ResizeSampledToCaptureSet()
+        {
             if (_sampled.Length != _transforms.length)
             {
                 _sampled.ResizeUninitialized(_transforms.length);
@@ -422,33 +468,37 @@ namespace MoodyBlues
         }
 
         /// <summary>
+        /// TransformAccessArray is maintained by the engine, which receives native notifications
+        /// when a contained transform is destroyed. If it ever evicts an entry on our behalf,
+        /// _transforms would shrink while _states/_objectIds did not -- misaligning every index
+        /// past that point and attributing the wrong ObjectID to the wrong transform, silently.
+        /// Two integer compares per tick rules that out; on failure this stops the recording.
+        /// </summary>
+        private bool CaptureArraysAligned()
+        {
+            if (_transforms.length == _states.Length && _transforms.length == _objectIds.Length) return true;
+
+            Debug.LogError(
+                "MoodyBluesSessionManager: capture arrays are misaligned " +
+                $"(transforms={_transforms.length}, states={_states.Length}, ids={_objectIds.Length}). " +
+                "Something mutated the TransformAccessArray outside the drain step. Stopping the " +
+                "recording rather than emitting events against the wrong ObjectIDs.");
+            FailFatally(Serializer.SessionEndReason.ClientError);
+            return false;
+        }
+
+        /// <summary>
         /// Catches transforms destroyed without going through MoodyBluesRuntimeManager.DeleteObject.
         ///
         /// This is deliberately NOT development-only. DeleteObject now recurses the subtree, so the
         /// sanctioned API unregisters everything it destroys -- but gameplay code calling
-        /// <c>Destroy()</c> directly stays possible, and the diff job has no managed access and so
-        /// cannot null-check. A dead entry left in the capture set would be sampled as garbage
-        /// every tick. One Unity null-check per tracked object per tick is the price of tolerating
-        /// raw Destroy(), and it is small next to the transform reads the same pass performs.
+        /// <c>Destroy()</c> directly stays possible, and a dead entry left in the capture set would
+        /// be sampled as garbage. The per-tick detection lives in <see cref="TransformDiffJob"/>
+        /// (<c>TransformAccess.isValid</c>), so this managed walk only runs on a tick where the job
+        /// flagged one, or where the set is about to be read on the main thread (the start snapshot).
         /// </summary>
         private void SweepDestroyedTransforms()
         {
-            // TransformAccessArray is maintained by the engine, which receives native notifications
-            // when a contained transform is destroyed. If it ever evicts an entry on our behalf,
-            // _transforms would shrink while _states/_objectIds did not -- misaligning every index
-            // past that point and attributing the wrong ObjectID to the wrong transform, silently.
-            // Two integer compares per tick rules that out.
-            if (_transforms.length != _states.Length || _transforms.length != _objectIds.Length)
-            {
-                Debug.LogError(
-                    "MoodyBluesSessionManager: capture arrays are misaligned " +
-                    $"(transforms={_transforms.length}, states={_states.Length}, ids={_objectIds.Length}). " +
-                    "Something mutated the TransformAccessArray outside the drain step. Stopping the " +
-                    "recording rather than emitting events against the wrong ObjectIDs.");
-                FailFatally(Serializer.SessionEndReason.ClientError);
-                return;
-            }
-
             int i = 0;
             while (i < _transforms.length)
             {
@@ -473,6 +523,8 @@ namespace MoodyBlues
 
                 // Do NOT advance: RemoveAtSwapBack moved the last element into slot i.
             }
+
+            ResizeSampledToCaptureSet();
         }
 
         private void RemoveFromCaptureSet(ushort id)
@@ -860,6 +912,7 @@ namespace MoodyBlues
             if (_states.IsCreated) _states.Dispose();
             if (_objectIds.IsCreated) _objectIds.Dispose();
             if (_sampled.IsCreated) _sampled.Dispose();
+            if (_anyInvalid.IsCreated) _anyInvalid.Dispose();
         }
     }
 }

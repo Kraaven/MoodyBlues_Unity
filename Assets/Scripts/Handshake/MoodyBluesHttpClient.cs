@@ -1,6 +1,4 @@
 using System;
-using System.IO;
-using System.IO.Compression;
 using System.Text;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -9,28 +7,26 @@ using UnityEngine.Networking;
 namespace MoodyBlues
 {
     /// <summary>
-    /// HTTP calls to the backend (see Spec.md Section 13): the session handshake, the
-    /// scene check, the connection test and the scene upload. Pure transport: MoodyBluesSessionManager decides when
-    /// to call these and what to do with the result. All methods must be called from the main
-    /// thread (UnityWebRequest requires it) and never throw.
+    /// HTTP calls the running game makes to the backend (see Spec.md Section 13): the session
+    /// handshake, with the record key. Scene checks, scene uploads and the connection test are
+    /// Editor-only and live in the Editor tools (MoodyBluesUploadClient). Pure transport:
+    /// MoodyBluesSessionManager decides when to call these and what to do with the result. All
+    /// methods must be called from the main thread (UnityWebRequest requires it) and never throw.
     /// </summary>
     public static class MoodyBluesHttpClient
     {
-        /// <summary>Header carrying the project's ingest key on every backend call (Spec.md Section 13.1).</summary>
-        public const string IngestKeyHeader = "X-MoodyBlues-Ingest-Key";
+        /// <summary>Header carrying the project's record or upload key on every backend call (Spec.md Section 13.1).</summary>
+        public const string KeyHeader = "X-MoodyBlues-Ingest-Key";
 
         /// <summary>Header carrying the session's stream token on the WebSocket upgrade.</summary>
         public const string StreamTokenHeader = "X-MoodyBlues-Stream-Token";
 
-        /// <summary>Tells the backend how many meshes the export had to leave out.</summary>
-        public const string SkippedMeshesHeader = "X-MoodyBlues-Skipped-Meshes";
-
         private static readonly int[] BackoffMillis = { 1000, 2000, 4000, 8000 };
 
-        /// <summary>Adds the ingest key header, if there is a key.</summary>
-        public static void SetIngestKey(UnityWebRequest request, string ingestKey)
+        /// <summary>Adds the key header, if there is a key.</summary>
+        public static void SetKey(UnityWebRequest request, string key)
         {
-            if (!string.IsNullOrEmpty(ingestKey)) request.SetRequestHeader(IngestKeyHeader, ingestKey);
+            if (!string.IsNullOrEmpty(key)) request.SetRequestHeader(KeyHeader, key);
         }
 
         /// <summary>
@@ -45,99 +41,18 @@ namespace MoodyBlues
             Func<bool> isCancelled)
         {
             return PostJsonWithRetriesAsync<HandshakeResponse>(
-                $"{connection.BaseUrl}/handshake", connection.IngestKey, JsonUtility.ToJson(request), "handshake", deadlineUtc, isCancelled);
-        }
-
-        /// <summary>POSTs /scenes/check. Returns null on failure, after logging why.</summary>
-        public static Task<SceneCheckResponse> CheckSceneAsync(
-            MoodyBluesConnection connection,
-            SceneCheckRequest request,
-            DateTime deadlineUtc)
-        {
-            return PostJsonWithRetriesAsync<SceneCheckResponse>(
-                $"{connection.BaseUrl}/scenes/check", connection.IngestKey, JsonUtility.ToJson(request), "scene check", deadlineUtc, null);
+                $"{connection.BaseUrl}/handshake", connection.Key, JsonUtility.ToJson(request), "handshake", deadlineUtc, isCancelled);
         }
 
         /// <summary>
-        /// GET /connection, once, no retries: the editor's Test Connection. Never throws. On success
-        /// the message names the project; otherwise it says what to fix.
+        /// POSTs JSON, retrying transient failures (network errors, 408, 5xx other than 507) with
+        /// backoff until <paramref name="deadlineUtc"/>. Other 4xx answers and 507 are final: the
+        /// request is wrong, or the server has said no, and asking again cannot change that.
+        /// Returns null on failure, after logging why.
         /// </summary>
-        public static async Task<(bool Ok, string Message)> TestConnectionAsync(MoodyBluesConnection connection, int timeoutSeconds = 15)
-        {
-            try
-            {
-                using UnityWebRequest req = UnityWebRequest.Get($"{connection.BaseUrl}/connection");
-                req.timeout = timeoutSeconds;
-                SetIngestKey(req, connection.IngestKey);
-                await SendAsync(req);
-
-                if (req.result == UnityWebRequest.Result.Success)
-                {
-                    ConnectionResponse body = JsonUtility.FromJson<ConnectionResponse>(req.downloadHandler.text);
-                    return (true, $"Connected to project \"{body?.projectName}\" on {connection.DisplayHost}.");
-                }
-
-                if (req.responseCode == 401)
-                {
-                    return (false, "The server does not accept this key; it may have been rotated. Copy the current " +
-                                   "connection string from the project page of the dashboard.");
-                }
-
-                if (req.responseCode == 404)
-                {
-                    return (false, $"{connection.DisplayHost} answered, but it is not a MoodyBlues server (or an older version). Check the connection string.");
-                }
-
-                return (false, req.responseCode > 0
-                    ? $"{connection.DisplayHost} answered with HTTP {req.responseCode}. Try again in a moment."
-                    : $"Could not reach {connection.DisplayHost}: {req.error}");
-            }
-            catch (Exception ex)
-            {
-                return (false, $"The connection test failed unexpectedly: {ex.Message}");
-            }
-        }
-
-        /// <summary>
-        /// POSTs an exported scene's .glb to the backend's sceneUploadUrl (Spec.md Section 13.3), gzipped
-        /// because UnityGLTF has no export-side Draco support (see SceneGltfExporter). Returns false
-        /// on failure, after logging why.
-        /// </summary>
-        public static async Task<bool> UploadSceneAsync(string sceneUploadUrl, string ingestKey, byte[] glb, int skippedMeshes = 0)
-        {
-            try
-            {
-                using UnityWebRequest req = new UnityWebRequest(sceneUploadUrl, UnityWebRequest.kHttpVerbPOST)
-                {
-                    uploadHandler = new UploadHandlerRaw(Gzip(glb)),
-                    downloadHandler = new DownloadHandlerBuffer()
-                };
-                req.SetRequestHeader("Content-Type", "model/gltf-binary");
-                req.SetRequestHeader("Content-Encoding", "gzip");
-                SetIngestKey(req, ingestKey);
-                if (skippedMeshes > 0) req.SetRequestHeader(SkippedMeshesHeader, skippedMeshes.ToString());
-
-                await SendAsync(req);
-
-                if (req.result != UnityWebRequest.Result.Success)
-                {
-                    Debug.LogError($"MoodyBluesHttpClient: scene upload to '{sceneUploadUrl}' failed ({req.responseCode}) - {req.error} {req.downloadHandler?.text}");
-                    return false;
-                }
-
-                Debug.Log($"MoodyBluesHttpClient: scene upload complete ({glb.Length} bytes).");
-                return true;
-            }
-            catch (Exception ex)
-            {
-                Debug.LogError($"MoodyBluesHttpClient: scene upload failed - {ex.Message}");
-                return false;
-            }
-        }
-
-        private static async Task<T> PostJsonWithRetriesAsync<T>(
+        public static async Task<T> PostJsonWithRetriesAsync<T>(
             string url,
-            string ingestKey,
+            string key,
             string json,
             string what,
             DateTime deadlineUtc,
@@ -145,7 +60,7 @@ namespace MoodyBlues
         {
             try
             {
-                if (string.IsNullOrEmpty(ingestKey))
+                if (string.IsNullOrEmpty(key))
                 {
                     Debug.LogError($"MoodyBluesHttpClient: {what} skipped. {MoodyBluesProjectSettings.NotSetMessage}");
                     return null;
@@ -169,7 +84,7 @@ namespace MoodyBlues
                         timeout = remainingSeconds,
                     };
                     req.SetRequestHeader("Content-Type", "application/json");
-                    SetIngestKey(req, ingestKey);
+                    SetKey(req, key);
 
                     await SendAsync(req);
 
@@ -187,15 +102,13 @@ namespace MoodyBlues
                         }
                     }
 
-                    // A 4xx (other than timeout/rate limit) means the request itself is wrong, e.g.
-                    // a wrong or rotated ingest key. Retrying cannot fix that.
+                    // 4xx other than 408 (a wrong key, a paused project, a quota) and 507 (storage
+                    // full) are answers, not glitches. Retrying cannot fix them, and would hammer
+                    // the server with the same refusal.
                     long status = req.responseCode;
-                    if (status >= 400 && status < 500 && status != 408 && status != 429)
+                    if ((status >= 400 && status < 500 && status != 408) || status == 507)
                     {
-                        string hint = status == 401
-                            ? " Paste the current connection string from the project page of the dashboard into MoodyBlues > Settings (it changes when the key is rotated)."
-                            : "";
-                        Debug.LogError($"MoodyBluesHttpClient: {what} rejected by the backend ({status}) - {req.downloadHandler.text}{hint}");
+                        Debug.LogError($"MoodyBluesHttpClient: {what} rejected by the backend ({status}). {DescribeRejection(status, req.downloadHandler.text)}");
                         return null;
                     }
 
@@ -218,17 +131,34 @@ namespace MoodyBlues
             }
         }
 
-        private static byte[] Gzip(byte[] data)
+        /// <summary>A sentence saying what a final HTTP refusal means and what to do about it.</summary>
+        public static string DescribeRejection(long status, string body)
         {
-            using var output = new MemoryStream();
-            using (var gzip = new GZipStream(output, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+            string detail = string.IsNullOrWhiteSpace(body) ? "" : $" Server says: {Truncate(body.Trim(), 300)}";
+            switch (status)
             {
-                gzip.Write(data, 0, data.Length);
+                case 401:
+                    return "The key was not recognised; it may have been rotated. Paste the current connection string from the " +
+                           "project page of the dashboard into MoodyBlues > Settings." + detail;
+                case 403:
+                    return "The server refused this request. Either recording is paused for this project (resume it on the " +
+                           "project page of the dashboard), or the key is the wrong kind: recording needs the record key (mbr_...), " +
+                           "scene uploads the upload key (mbu_...)." + detail;
+                case 429:
+                    return "This project has reached its session limit (too many recordings at once, or too many today). " +
+                           "Nothing is recorded now; try again later, or ask the project owner to raise the limit." + detail;
+                case 507:
+                    return "This project's storage is full, so the server cannot accept new recordings. Delete old sessions or " +
+                           "scenes on the dashboard to free space." + detail;
+                default:
+                    return detail.Length > 0 ? detail.TrimStart() : "";
             }
-            return output.ToArray();
         }
 
-        private static Task SendAsync(UnityWebRequest request)
+        private static string Truncate(string text, int max) => text.Length <= max ? text : text.Substring(0, max) + "...";
+
+        /// <summary>Sends the request and completes when it is done, on the main thread.</summary>
+        public static Task SendAsync(UnityWebRequest request)
         {
             var tcs = new TaskCompletionSource<bool>();
             UnityWebRequestAsyncOperation op = request.SendWebRequest();

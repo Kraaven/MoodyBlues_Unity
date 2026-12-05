@@ -19,7 +19,10 @@ namespace MoodyBlues.EditorTools
     /// 3. assigns ObjectIDs with the same walk as the running game (SceneWalk);
     /// 4. computes the scene hash and exports the GLB;
     /// 5. destroys the templates, and later restores the scenes that were open;
-    /// 6. saves the export under Library/MoodyBlues/Exports, then uploads it if the backend lacks it.
+    /// 6. saves the export under Library/MoodyBlues/Exports, then uploads it, with the upload key,
+    ///    if the backend lacks it.
+    ///
+    /// This is the only way a scene reaches the backend: a running game never uploads it.
     ///
     /// The saved copy is deleted once the backend has the version, so whatever is left in that
     /// folder is what Upload Pending Exports retries.
@@ -30,6 +33,13 @@ namespace MoodyBlues.EditorTools
 
         private static readonly TimeSpan CheckTimeout = TimeSpan.FromSeconds(30);
 
+        private enum SceneSendResult
+        {
+            Uploaded,
+            AlreadyOnServer,
+            Failed,
+        }
+
         /// <summary>Metadata saved next to each exported .glb.</summary>
         [Serializable]
         public sealed class SavedExport
@@ -38,7 +48,6 @@ namespace MoodyBlues.EditorTools
             public string sceneHash;
             public string scenePath;
             public string sceneName;
-            public int skippedMeshes;
             public string createdUtc;
 
             [NonSerialized] public string GlbPath;
@@ -246,7 +255,7 @@ namespace MoodyBlues.EditorTools
                     SceneContentHashEditor.Compute(scene.path),
                     SceneHasher.ComputeStructuralHash(scene.name, walk));
 
-                byte[] glb = SceneGltfExporter.Export(scene, ids, out int skippedMeshes);
+                byte[] glb = SceneGltfExporter.Export(scene, ids);
 
                 var saved = new SavedExport
                 {
@@ -254,7 +263,6 @@ namespace MoodyBlues.EditorTools
                     sceneHash = sceneHash,
                     scenePath = scene.path,
                     sceneName = scene.name,
-                    skippedMeshes = skippedMeshes,
                     createdUtc = DateTime.UtcNow.ToString("o"),
                 };
                 Save(saved, glb);
@@ -340,7 +348,7 @@ namespace MoodyBlues.EditorTools
         {
             try
             {
-                if (!MoodyBluesProjectSettings.TryGetConnection(out MoodyBluesConnection connection, out string error))
+                if (!MoodyBluesUploadKey.TryGetConnection(out MoodyBluesConnection connection, out string error))
                 {
                     Debug.LogWarning($"MoodyBlues: {exports.Count} scene export(s) not uploaded. {error} Then use MoodyBlues > Upload Pending Exports.");
                     return;
@@ -369,8 +377,8 @@ namespace MoodyBlues.EditorTools
 
         /// <summary>
         /// Checks one saved export against the project's backend and uploads it if missing. The
-        /// connection is the project's current one, not the one at export time, so an export made
-        /// before the key was rotated (or before the project was connected) still goes through.
+        /// connection is the current upload key's, not the one at export time, so an export made
+        /// before the key was rotated (or before it was set) still goes through.
         /// </summary>
         private static async Task<SceneSendResult> UploadAsync(SavedExport saved, MoodyBluesConnection connection)
         {
@@ -380,7 +388,7 @@ namespace MoodyBlues.EditorTools
                 sceneHash = saved.sceneHash,
             };
 
-            SceneCheckResponse check = await MoodyBluesHttpClient.CheckSceneAsync(connection, request, DateTime.UtcNow + CheckTimeout);
+            SceneCheckResponse check = await MoodyBluesUploadClient.CheckSceneAsync(connection, request, DateTime.UtcNow + CheckTimeout);
             if (check == null)
             {
                 Debug.LogWarning($"MoodyBlues: could not upload '{saved.sceneName}' (the scene check failed; see the error above).");
@@ -394,7 +402,7 @@ namespace MoodyBlues.EditorTools
             }
 
             byte[] glb = File.ReadAllBytes(saved.GlbPath);
-            if (!await MoodyBluesHttpClient.UploadSceneAsync(check.sceneUploadUrl, connection.IngestKey, glb, saved.skippedMeshes))
+            if (!await MoodyBluesUploadClient.UploadSceneAsync(connection, check.sceneUploadUrl, glb))
             {
                 return SceneSendResult.Failed;
             }

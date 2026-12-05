@@ -32,8 +32,27 @@ namespace MoodyBlues
         /// <summary>The change gate, by value so Burst never reads managed statics.</summary>
         public DeltaChangeGate Gate;
 
+        /// <summary>
+        /// One element, zeroed by the caller before scheduling; set to 1 when any tracked transform
+        /// has been destroyed. Every writer stores the same value, so the unsynchronised writes
+        /// from parallel workers cannot disagree. This is what lets the main thread skip its
+        /// per-transform Unity null-check sweep on every tick where nothing died.
+        /// </summary>
+        [NativeDisableParallelForRestriction]
+        public NativeArray<int> AnyInvalid;
+
         public void Execute(int index, TransformAccess transform)
         {
+            // A destroyed transform's native handle is gone; reading it would be undefined. Leave
+            // a zero mask (nothing to send) and flag it for the main-thread sweep, which removes
+            // the entry and re-runs this job because removal reshuffles indices.
+            if (!transform.isValid)
+            {
+                AnyInvalid[0] = 1;
+                Sampled[index] = default;
+                return;
+            }
+
             // Local space only. The protocol transmits local transforms, and reading world values
             // here would also pull in matrix work this pass has no use for.
             Vector3 position = transform.localPosition;

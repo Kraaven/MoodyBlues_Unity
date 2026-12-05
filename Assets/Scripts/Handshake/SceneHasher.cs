@@ -69,12 +69,12 @@ namespace MoodyBlues
 
         /// <summary>
         /// The full scene hash sent in the handshake: SHA-256 over the content hash (the assets the
-        /// scene uses, see SceneContentHash), the structural hash, and, for scenes exported on every
-        /// run, the hash of that export, and <see cref="ExportFormatVersion"/>. Lowercase hex.
+        /// scene uses, see SceneContentHash), the structural hash, and <see cref="ExportFormatVersion"/>.
+        /// Lowercase hex. The Editor export and the running game compute it the same way.
         /// </summary>
-        public static string Combine(string contentHash, string structuralHash, string exportHash = null)
+        public static string Combine(string contentHash, string structuralHash)
         {
-            return HashText($"format:{ExportFormatVersion}\ncontent:{contentHash ?? ""}\nstructure:{structuralHash}\nexport:{exportHash ?? ""}");
+            return HashText($"format:{ExportFormatVersion}\ncontent:{contentHash ?? ""}\nstructure:{structuralHash}");
         }
 
         public static string HashBytes(byte[] bytes)

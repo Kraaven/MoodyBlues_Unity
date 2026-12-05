@@ -8,13 +8,13 @@ namespace MoodyBlues.EditorTools
 {
     /// <summary>
     /// Before a Player build, for every recorded scene in the build (Spec.md Section 13.3):
-    /// - scenes that export at runtime get Read/Write enabled on their models;
-    /// - scenes with Export Scene on Build are exported in the Editor and uploaded if the backend
-    ///   lacks that version (the upload finishes after the build returns);
-    /// - scenes with both export settings off get a warning.
+    /// - scenes with Export Scene on Build are exported in the Editor and uploaded, with the upload
+    ///   key, if the backend lacks that version (the upload finishes after the build returns);
+    /// - scenes with export switched off get a warning.
     ///
-    /// Nothing here can fail the build. A failed export only warns, and anything not uploaded
-    /// stays in Library/MoodyBlues/Exports for MoodyBlues > Upload Pending Exports.
+    /// Nothing here can fail the build. A failed export, or a missing upload key, only warns, and
+    /// anything not uploaded stays in Library/MoodyBlues/Exports for MoodyBlues > Upload Pending
+    /// Exports. The build itself carries only the record key.
     ///
     /// A pre-build step rather than a per-scene build callback: Unity skips per-scene callbacks for
     /// scenes it has cached from an earlier build.
@@ -40,22 +40,9 @@ namespace MoodyBlues.EditorTools
             List<string> scenes = MoodyBluesSceneExport.FindRecorderScenesInBuild();
             if (scenes.Count == 0) return;
 
-            if (!MoodyBluesProjectSettings.TryGetConnection(out _, out string connectionError))
+            if (!MoodyBluesProjectSettings.TryGetRecordConnection(out _, out string connectionError))
             {
-                // Exports are still made and saved; Upload Pending Exports sends them once connected.
-                Debug.LogWarning($"MoodyBlues: {connectionError} This build will not record, and its scene exports are kept for Upload Pending Exports.");
-            }
-
-            List<string> runtimeExportScenes = MoodyBluesMeshReadability.ScenesWithRuntimeExport(scenes);
-            if (runtimeExportScenes.Count > 0)
-            {
-                (int models, long extraBytes) = MoodyBluesMeshReadability.MakeReadable(runtimeExportScenes);
-                if (models > 0)
-                {
-                    Debug.Log(
-                        $"MoodyBlues: enabled Read/Write on {models} model(s) for runtime scene export, about " +
-                        $"{MoodyBluesMeshReadability.FormatBytes(extraBytes)} of extra mesh memory in the Player.");
-                }
+                Debug.LogWarning($"MoodyBlues: {connectionError} This build has no record connection string, so it will not record.");
             }
 
             var toExport = new List<string>();
@@ -63,21 +50,29 @@ namespace MoodyBlues.EditorTools
             {
                 MoodyBluesClientConfig config = MoodyBluesSceneExport.PeekSettings(path);
 
-                if (!config.ExportSceneOnBuild && !config.ExportSceneOnRuntimeStart)
+                if (!config.ExportSceneOnBuild)
                 {
                     Debug.LogWarning(
-                        $"MoodyBlues: '{path}' has scene export switched off. Its recordings wait on the backend until " +
+                        $"MoodyBlues: '{path}' has Export Scene on Build switched off. Its recordings wait on the backend until " +
                         "you export it with MoodyBlues > Export This Scene.");
                 }
-                else if (config.ExportSceneOnBuild && !config.AlwaysExportAtRuntime)
+                else
                 {
-                    // Always Export at Runtime folds the runtime export into the hash, so an Editor
-                    // export could never match it.
                     toExport.Add(path);
                 }
             }
 
             if (toExport.Count == 0) return;
+
+            bool canUpload = MoodyBluesUploadKey.TryGetConnection(out _, out string uploadError);
+            if (!canUpload)
+            {
+                // Exports are still made and saved; Upload Pending Exports sends them once the key is set.
+                Debug.LogWarning(
+                    $"MoodyBlues: the scene(s) in this build cannot be uploaded. {uploadError} " +
+                    "The exports are kept; once the key is set, use MoodyBlues > Upload Pending Exports. " +
+                    "Until the server has the scene, recordings from this build wait and cannot be replayed.");
+            }
 
             var exported = new List<MoodyBluesSceneExport.SavedExport>();
             MoodyBluesSceneExport.WithEachSceneOpen(toExport, scene =>
@@ -86,7 +81,7 @@ namespace MoodyBlues.EditorTools
                 if (saved != null) exported.Add(saved);
             }, "Build-time scene export");
 
-            if (exported.Count > 0) MoodyBluesSceneExport.UploadInBackground(exported);
+            if (exported.Count > 0 && canUpload) MoodyBluesSceneExport.UploadInBackground(exported);
         }
     }
 }

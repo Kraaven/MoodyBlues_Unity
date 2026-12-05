@@ -60,25 +60,9 @@ namespace MoodyBlues
 
         [Header("Scene Export")]
         [Tooltip("When a Player is built, export this scene in the Editor and upload it if the server " +
-                 "does not have this version. Needs no Read/Write on meshes. A failed upload only warns; " +
-                 "use MoodyBlues > Upload Pending Exports later.")]
+                 "does not have this version. Needs the upload key (MoodyBlues > Settings). A failed " +
+                 "upload only warns; use MoodyBlues > Upload Pending Exports later.")]
         [SerializeField] private bool exportSceneOnBuild = true;
-
-        [Tooltip("If the server does not have this scene version when the game starts, export it in the " +
-                 "running game and upload it.\n\nCost: every model in this scene must have Read/Write " +
-                 "enabled (MoodyBlues > Make Scene Meshes Readable does it, and builds do it " +
-                 "automatically). That keeps a CPU copy of each mesh in memory, roughly doubling mesh " +
-                 "memory on Quest. Statically batched meshes cannot be exported at runtime.")]
-        [SerializeField] private bool exportSceneOnRuntimeStart = false;
-
-        [Tooltip("For scenes that build meshes or materials in code. Always export the scene at runtime " +
-                 "Start and fold the export into the scene hash, so generated content that differs between " +
-                 "runs gets its own version. Costs an export every time the scene loads.")]
-        [SerializeField] private bool alwaysExportAtRuntime = false;
-
-        [Tooltip("Let the runtime export also run in Editor Play mode. Off: in the Editor, export with " +
-                 "the MoodyBlues menu instead.")]
-        [SerializeField] private bool exportSceneFromEditor = false;
 
         // ---- Quantization ranges --------------------------------------------------------------
         // These trade precision against headroom: a tighter range spends its bits on a smaller
@@ -123,13 +107,6 @@ namespace MoodyBlues
         public RecordingMode RecordingMode => recordingMode;
         public int MessageSizeBytes => (int)messageSize * 1024;
         public bool ExportSceneOnBuild => exportSceneOnBuild;
-        public bool ExportSceneOnRuntimeStart => exportSceneOnRuntimeStart;
-        public bool AlwaysExportAtRuntime => exportSceneOnRuntimeStart && alwaysExportAtRuntime;
-        public bool ExportSceneFromEditor => exportSceneFromEditor;
-
-        /// <summary>Whether the running game (or Play mode, if allowed) may export and upload this scene.</summary>
-        public bool RuntimeExportAllowed =>
-            exportSceneOnRuntimeStart && (!Application.isEditor || exportSceneFromEditor);
 
         public float PositionRange => positionRange;
         public float ScaleMin => scaleMin;

@@ -35,7 +35,7 @@ namespace MoodyBlues.EditorTools
         {
             serializedObject.Update();
 
-            if (!MoodyBluesProjectSettings.TryGetConnection(out _, out string connectionError))
+            if (!MoodyBluesProjectSettings.TryGetRecordConnection(out _, out string connectionError))
             {
                 EditorGUILayout.HelpBox(connectionError, MessageType.Warning);
                 if (GUILayout.Button("Open MoodyBlues Settings")) MoodyBluesSettingsProvider.Open();
@@ -69,47 +69,34 @@ namespace MoodyBlues.EditorTools
             EditorGUILayout.LabelField("Scene Export", EditorStyles.boldLabel);
 
             SerializedProperty onBuild = serializedObject.FindProperty("exportSceneOnBuild");
-            SerializedProperty onRuntime = serializedObject.FindProperty("exportSceneOnRuntimeStart");
-            SerializedProperty always = serializedObject.FindProperty("alwaysExportAtRuntime");
-            SerializedProperty fromEditor = serializedObject.FindProperty("exportSceneFromEditor");
 
-            bool wasExporting = onBuild.boolValue || onRuntime.boolValue;
-
+            bool wasExporting = onBuild.boolValue;
             EditorGUILayout.PropertyField(onBuild);
-            EditorGUILayout.PropertyField(onRuntime);
-            if (onRuntime.boolValue)
-            {
-                EditorGUI.indentLevel++;
-                EditorGUILayout.PropertyField(always);
-                EditorGUI.indentLevel--;
-                EditorGUILayout.HelpBox(
-                    "Runtime export needs Read/Write on every model in this scene, which keeps a CPU copy " +
-                    "of each mesh in memory (roughly double the mesh memory on Quest). Builds enable it " +
-                    "automatically; MoodyBlues > Make Scene Meshes Readable does it now.",
-                    MessageType.None);
-            }
 
-            bool isExporting = onBuild.boolValue || onRuntime.boolValue;
-            if (wasExporting && !isExporting)
+            if (wasExporting && !onBuild.boolValue)
             {
                 // Deferred: a modal dialog in the middle of an inspector layout pass breaks the layout.
                 EditorApplication.delayCall += () => EditorUtility.DisplayDialog(
                     "MoodyBlues: scene export is off",
-                    "Neither build-time nor runtime export is enabled for scenes using this config.\n\n" +
+                    "Builds will not export or upload scenes using this config.\n\n" +
                     "Recordings will still be made, but they can only be replayed once you export the scene " +
                     "yourself with MoodyBlues > Export This Scene (or Export All Scenes).",
                     "OK");
             }
 
-            if (!isExporting)
+            if (!onBuild.boolValue)
             {
                 EditorGUILayout.HelpBox(
                     "Scene export is off. Export the scene yourself with MoodyBlues > Export This Scene, " +
                     "otherwise recordings wait for their scene and cannot be replayed.",
                     MessageType.Warning);
             }
-
-            EditorGUILayout.PropertyField(fromEditor);
+            else if (!MoodyBluesUploadKey.TryGetConnection(out _, out string uploadError))
+            {
+                EditorGUILayout.HelpBox(
+                    "Builds export this scene but cannot upload it yet. " + uploadError,
+                    MessageType.Warning);
+            }
         }
 
         private void DrawQuantizationSection()

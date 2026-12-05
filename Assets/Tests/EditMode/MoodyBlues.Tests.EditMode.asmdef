@@ -3,6 +3,7 @@
     "rootNamespace": "MoodyBlues.Tests",
     "references": [
         "MoodyBlues",
+        "MoodyBlues.EditorTools",
         "UnityEngine.TestRunner",
         "UnityEditor.TestRunner"
     ],

@@ -73,42 +73,14 @@ namespace MoodyBlues.EditorTools
                 return;
             }
 
+            if (!MoodyBluesUploadKey.TryGetConnection(out _, out string uploadError))
+            {
+                if (EditorUtility.DisplayDialog(Title, uploadError, "Open Settings", "Close")) MoodyBluesSettingsProvider.Open();
+                return;
+            }
+
             Debug.Log($"MoodyBlues: uploading {pending.Count} saved export(s)...");
             MoodyBluesSceneExport.UploadInBackground(pending);
-        }
-
-        [MenuItem(Root + "Make Scene Meshes Readable", priority = 40)]
-        internal static void MakeSceneMeshesReadable()
-        {
-            List<string> scenes = MoodyBluesMeshReadability.ScenesWithRuntimeExport(MoodyBluesSceneExport.FindRecorderScenesInProject());
-            if (scenes.Count == 0)
-            {
-                EditorUtility.DisplayDialog(Title, "No recorded scene has Export Scene on Runtime Start on, so no model needs Read/Write.", "OK");
-                return;
-            }
-
-            List<string> models = MoodyBluesMeshReadability.FindUnreadableModels(scenes);
-            if (models.Count == 0)
-            {
-                EditorUtility.DisplayDialog(Title, "Every model used by scenes with runtime export already has Read/Write enabled.", "OK");
-                return;
-            }
-
-            long extraBytes = 0;
-            foreach (string model in models) extraBytes += MoodyBluesMeshReadability.EstimateMeshBytes(model);
-
-            string list = models.Count <= 15 ? string.Join("\n", models) : string.Join("\n", models.GetRange(0, 15)) + $"\n... and {models.Count - 15} more";
-            if (!EditorUtility.DisplayDialog(
-                    Title,
-                    $"Enable Read/Write on {models.Count} model(s)? This adds about " +
-                    $"{MoodyBluesMeshReadability.FormatBytes(extraBytes)} of mesh memory in the Player.\n\n{list}",
-                    "Enable", "Cancel"))
-            {
-                return;
-            }
-
-            (int changed, long bytes) = MoodyBluesMeshReadability.MakeReadable(scenes);
-            Debug.Log($"MoodyBlues: enabled Read/Write on {changed} model(s), about {MoodyBluesMeshReadability.FormatBytes(bytes)} of extra mesh memory.");
         }
 
         [MenuItem(Root + "Validate Scenes", priority = 41)]
@@ -126,7 +98,7 @@ namespace MoodyBlues.EditorTools
             var report = new StringBuilder();
             int issues = 0;
 
-            if (!MoodyBluesProjectSettings.TryGetConnection(out _, out string connectionError))
+            if (!MoodyBluesProjectSettings.TryGetRecordConnection(out _, out string connectionError))
             {
                 report.AppendLine($"Project: {connectionError}");
                 issues++;
@@ -147,27 +119,16 @@ namespace MoodyBlues.EditorTools
                     }
                 }
 
-                if (!config.ExportSceneOnBuild && !config.ExportSceneOnRuntimeStart)
+                if (!config.ExportSceneOnBuild)
                 {
-                    report.AppendLine($"{path}: both export settings are off. Export it with MoodyBlues > Export This Scene.");
+                    report.AppendLine($"{path}: Export Scene on Build is off. Export it with MoodyBlues > Export This Scene.");
                     issues++;
-                }
-
-                if (config.ExportSceneOnRuntimeStart)
-                {
-                    foreach (string model in MoodyBluesMeshReadability.FindUnreadableModels(new[] { path }))
-                    {
-                        report.AppendLine($"{path}: model '{model}' has no Read/Write, so a runtime export leaves it out.");
-                        issues++;
-                    }
                 }
             }
 
             bool opened = MoodyBluesSceneExport.WithEachSceneOpen(scenes, scene =>
             {
-                MoodyBluesClientConfig config = MoodyBluesSceneExport.PeekSettings(scene.path);
-                bool runtimeExport = config.ExportSceneOnRuntimeStart;
-                issues += ValidateOpenScene(scene, runtimeExport, report);
+                issues += ValidateOpenScene(scene, report);
             }, "Validate Scenes");
 
             if (!opened) report.AppendLine("Renderers were not checked: an open scene has unsaved changes.");
@@ -181,7 +142,7 @@ namespace MoodyBlues.EditorTools
                 "OK");
         }
 
-        private static int ValidateOpenScene(Scene scene, bool runtimeExport, StringBuilder report)
+        private static int ValidateOpenScene(Scene scene, StringBuilder report)
         {
             int issues = 0;
             var renderers = new List<Renderer>();
@@ -214,15 +175,6 @@ namespace MoodyBlues.EditorTools
                     report.AppendLine(
                         $"{scene.path}: '{GetPath(renderer.transform)}' has {materials} material(s) for {mesh.subMeshCount} submesh(es); " +
                         "the replay may show different materials than the game.");
-                    issues++;
-                }
-
-                if (runtimeExport && renderer is MeshRenderer &&
-                    GameObjectUtility.AreStaticEditorFlagsSet(renderer.gameObject, StaticEditorFlags.BatchingStatic))
-                {
-                    report.AppendLine(
-                        $"{scene.path}: '{GetPath(renderer.transform)}' is Batching Static. With static batching on, a runtime " +
-                        "export cannot include it; export this scene from the Editor instead.");
                     issues++;
                 }
             }
