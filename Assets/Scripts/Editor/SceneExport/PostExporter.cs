@@ -16,6 +16,16 @@ namespace MoodyBlues
     /// </summary>
     internal static class PostExporter
     {
+        /// <summary>The active URP asset's shadow distance in metres; 0 when the pipeline is not URP.</summary>
+        public static float ShadowDistance()
+        {
+#if MOODYBLUES_URP
+            return UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset urp ? urp.shadowDistance : 0f;
+#else
+            return 0f;
+#endif
+        }
+
         public static JObject Build()
         {
 #if MOODYBLUES_URP

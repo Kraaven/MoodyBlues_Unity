@@ -46,6 +46,17 @@ namespace MoodyBlues.Tests
             Assert.AreEqual("indirect", SceneLookMath.MixedModeName(MixedLightingMode.IndirectOnly));
         }
 
+        // ---- Shadow casting -----------------------------------------------------------------------
+
+        [Test]
+        public void ShadowCastingName_WritesOnlyWhatDiffersFromTheDefault()
+        {
+            Assert.IsNull(SceneLookMath.ShadowCastingName(ShadowCastingMode.On), "On is the default and is not written");
+            Assert.AreEqual("off", SceneLookMath.ShadowCastingName(ShadowCastingMode.Off));
+            Assert.AreEqual("shadowsOnly", SceneLookMath.ShadowCastingName(ShadowCastingMode.ShadowsOnly));
+            Assert.AreEqual("twoSided", SceneLookMath.ShadowCastingName(ShadowCastingMode.TwoSided));
+        }
+
         // ---- RGBM -------------------------------------------------------------------------------
 
         [Test]

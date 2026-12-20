@@ -7,9 +7,9 @@ namespace MoodyBlues.Samples
     public class BallsSpawner : MonoBehaviour
     {
         [SerializeField]
-        [Tooltip("Prefab name as configured on MoodyBluesRuntimeManager. Spawning by name rather " +
-                 "than list index means reordering that list can't silently change what spawns.")]
-        private string prefabName = "Ball";
+        [Tooltip("The ball prefab. A plain Instantiate is recorded as long as the prefab is in the " +
+                 "scene's prefab library (referencing it here is enough for the collector to find it).")]
+        private GameObject ballPrefab;
 
         [SerializeField] private int maxBallCount = 5;
         [SerializeField] private float spawnInterval = 1.5f;
@@ -73,37 +73,28 @@ namespace MoodyBlues.Samples
                 float randomScaleValue = Random.Range(0.5f, 2.0f);
                 Vector3 randomScale = new Vector3(randomScaleValue, randomScaleValue, randomScaleValue);
 
-                GameObject newBall = MoodyBluesRuntimeManager.Instance.InstantiateObject(
-                    prefabName,
-                    randomPosition,
-                    Quaternion.identity,
-                    randomScale,
-                    this.transform,
-                    true
-                );
+                GameObject newBall = Instantiate(ballPrefab, randomPosition, Quaternion.identity, transform);
+                newBall.transform.localScale = randomScale;
 
-                if (newBall != null)
+                MoodyBluesLog.Info($"Ball spawned: {newBall.name}", LogColor.Cyan);
+
+                if (spawnedBalls.Count >= maxBallCount)
                 {
-                    MoodyBluesLog.Info($"Ball spawned: {newBall.name}", LogColor.Cyan);
-
-                    if (spawnedBalls.Count >= maxBallCount)
+                    GameObject oldestBall = spawnedBalls.Dequeue();
+                    if (oldestBall != null)
                     {
-                        GameObject oldestBall = spawnedBalls.Dequeue();
-                        if (oldestBall != null)
-                        {
-                            DeleteBall(oldestBall);
-                        }
+                        DeleteBall(oldestBall);
                     }
-
-                    spawnedBalls.Enqueue(newBall);
                 }
+
+                spawnedBalls.Enqueue(newBall);
             }
         }
 
         private static void DeleteBall(GameObject ball)
         {
             MoodyBluesLog.Info($"Ball deleted: {ball.name}", LogColor.Orange);
-            MoodyBluesRuntimeManager.Instance.DeleteObject(ball);
+            Destroy(ball);
         }
     }
 }

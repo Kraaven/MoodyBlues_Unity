@@ -67,9 +67,7 @@ namespace MoodyBlues.Playground
                 transform.localScale = start * s;
                 yield return null;
             }
-            // Tracked objects must go through the recorder so the recording stays consistent.
-            if (MoodyBluesRuntimeManager.Instance != null) MoodyBluesRuntimeManager.Instance.DeleteObject(gameObject);
-            else Destroy(gameObject);
+            Destroy(gameObject);
         }
     }
 }

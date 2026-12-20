@@ -58,8 +58,7 @@ namespace MoodyBlues.Samples
             MoodyBluesLog.Info($"ob:{name} moved under {newParent.name}");
 
             // keepWorldPosition = true so the cube doesn't jump when re-parented
-            // transform.SetParent(newParent, true);
-            MoodyBluesRuntimeManager.Instance.SetObjectParent(this.gameObject, newParent, true);
+            transform.SetParent(newParent, true);
         }
 
 

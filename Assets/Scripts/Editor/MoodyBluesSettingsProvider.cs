@@ -60,6 +60,7 @@ namespace MoodyBlues.EditorTools
         {
             DrawRecordConnection();
             DrawUploadConnection();
+            DrawObjectRecording();
 
             EditorGUILayout.Space();
             using (new EditorGUILayout.HorizontalScope())
@@ -88,7 +89,7 @@ namespace MoodyBlues.EditorTools
             ToolButton("Export This Scene", "Export the active scene and upload it, with the upload key, if the server lacks this version.", MoodyBluesMenu.ExportThisScene);
             ToolButton("Export All Scenes", "Every scene under Assets/ that has a MoodyBluesSessionManager.", MoodyBluesMenu.ExportAllScenes);
             ToolButton("Upload Pending Exports", "Upload exports that were saved but not uploaded yet (needs the upload key).", MoodyBluesMenu.UploadPendingExports);
-                        ToolButton("Validate Scenes", "List problems that would make a replay differ from the game.", MoodyBluesMenu.ValidateScenes);
+            ToolButton("Validate Scenes", "List problems that would make a replay differ from the game.", MoodyBluesMenu.ValidateScenes);
         }
 
         private static void DrawRecordConnection()
@@ -96,16 +97,16 @@ namespace MoodyBlues.EditorTools
             MoodyBluesProjectSettings existing = MoodyBluesProjectSettings.Load();
 
             EditorGUILayout.Space();
-            EditorGUILayout.LabelField("Record connection (included in builds)", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("Record key (included in builds)", EditorStyles.boldLabel);
             EditorGUILayout.LabelField(
-                "Copy the record connection string (https://mbr_...@server) from your project's page in the MoodyBlues " +
+                "Copy the record key (https://mbr_...@server) from your project's page in the MoodyBlues " +
                 "dashboard and paste it here. It is set once for the whole Unity project and included in builds. " +
                 "It can only start recordings, so it is fine to commit.",
                 EditorStyles.wordWrappedMiniLabel);
 
             string current = existing != null ? existing.RecordConnectionString : "";
             EditorGUI.BeginChangeCheck();
-            string edited = EditorGUILayout.TextField("Record Connection String", current);
+            string edited = EditorGUILayout.TextField("Record key", current);
             if (EditorGUI.EndChangeCheck())
             {
                 SaveRecord(edited.Trim());
@@ -127,20 +128,44 @@ namespace MoodyBlues.EditorTools
             }
         }
 
+        private static void DrawObjectRecording()
+        {
+            EditorGUILayout.Space();
+            EditorGUILayout.LabelField("Object recording", EditorStyles.boldLabel);
+
+            bool consistent = MoodyBluesObjectHooksSetting.Consistent;
+            EditorGUI.showMixedValue = !consistent;
+            EditorGUI.BeginChangeCheck();
+            bool enabled = EditorGUILayout.Toggle("Record object calls automatically", MoodyBluesObjectHooksSetting.Enabled);
+            bool changed = EditorGUI.EndChangeCheck();
+            EditorGUI.showMixedValue = false;
+            if (changed) MoodyBluesObjectHooksSetting.Enabled = enabled;
+
+            EditorGUILayout.LabelField(
+                "Records Instantiate, Destroy, SetActive and SetParent in your scripts without changing them. Turning it off records " +
+                "only direct MoodyBluesObjects calls. Changing it recompiles scripts.",
+                EditorStyles.wordWrappedMiniLabel);
+
+            if (!consistent)
+            {
+                EditorGUILayout.HelpBox("The build targets disagree. Toggling the setting applies it to all of them.", MessageType.Warning);
+            }
+        }
+
         private static void DrawUploadConnection()
         {
             EditorGUILayout.Space();
-            EditorGUILayout.LabelField("Upload connection (this machine only)", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("Upload key (this machine only)", EditorStyles.boldLabel);
             EditorGUILayout.LabelField(
                 "Scenes are uploaded from the Editor, in builds and by MoodyBlues > Upload Pending Exports, with the upload " +
-                "connection string (https://mbu_...@server) from the same dashboard page. It is never part of a build.",
+                "key (https://mbu_...@server) from the same dashboard page. It is never part of a build.",
                 EditorStyles.wordWrappedMiniLabel);
 
             bool fromEnvironment = MoodyBluesUploadKey.IsFromEnvironment;
             string stored = MoodyBluesUploadKey.ReadFile();
 
             EditorGUI.BeginChangeCheck();
-            string edited = EditorGUILayout.PasswordField("Upload Connection String", stored);
+            string edited = EditorGUILayout.PasswordField("Upload key", stored);
             if (EditorGUI.EndChangeCheck())
             {
                 MoodyBluesUploadKey.WriteFile(edited);

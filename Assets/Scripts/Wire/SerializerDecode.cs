@@ -202,6 +202,32 @@ namespace MoodyBlues
             }
         }
 
+        /// <summary>
+        /// The pose a receiver holds after an InstantiateObject: the quantized values it decodes
+        /// from the event's position, rotation and scale fields. Same decoders as the transform
+        /// path, so a spawn's baseline is exactly what the receiver has. False if
+        /// <paramref name="eventBytes"/> is not a complete InstantiateObject.
+        /// </summary>
+        public static bool TryDecodeInstantiatePose(
+            ReadOnlySpan<byte> eventBytes,
+            out Vector3 position,
+            out Quaternion rotation,
+            out Vector3 scale)
+        {
+            position = default;
+            rotation = Quaternion.identity;
+            scale = Vector3.one;
+
+            if (eventBytes.Length < InstantiateObjectSize || eventBytes[0] != (byte)EventType.InstantiateObject) return false;
+
+            // Envelope, then template id (2) and parent id (2), then the pose as in ReparentObject.
+            ReadOnlySpan<byte> p = eventBytes.Slice(EnvelopeSize + 4);
+            position = DecodeTruePosition(p);
+            rotation = DecodeTrueRotation(p.Slice(6));
+            scale = DecodeScale(p.Slice(10));
+            return true;
+        }
+
         private static Vector3 Uniform(float v) => new Vector3(v, v, v);
 
         private static Vector3 DecodeTruePosition(ReadOnlySpan<byte> p) =>

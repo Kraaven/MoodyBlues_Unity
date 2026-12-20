@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Security.Cryptography;
 using System.Text;
 using UnityEngine;
-using UnityEngine.SceneManagement;
 
 namespace MoodyBlues
 {
@@ -20,14 +19,16 @@ namespace MoodyBlues
     ///
     /// Neither part needs a GLB export, so the hash is cheap enough to compute on every load.
     ///
-    /// WHEN the structural hash samples matters as much as what. At runtime it runs from
-    /// MoodyBluesSessionManager.Start, which (with that component's execution order of 1000) is
-    /// after every other Awake and Start, so the transforms it reads have a defined moment.
+    /// WHEN the structural hash samples matters as much as what. At runtime the session manager
+    /// walks the scene in the earliest Awake (before any game script), so the walk sees the scene
+    /// as saved, exactly as the editor export does. Moves, spawns and destroys that scripts make
+    /// afterwards are not part of the hash; the start-of-recording snapshot carries them.
+    /// The prefab library is part of the walk (virtually at runtime, see SceneWalk).
     ///
     /// Structural buffer layout:
     ///   [sceneName UTF8] [0x00]
     ///   for each ObjectID (walk order):
-    ///     [hierarchyPath UTF8] [0x00] [ObjectID 2B LE]
+    ///     [hierarchyPath UTF8] [0x00] [ObjectID 2B LE]   (sibling index counts walked siblings only)
     ///     [localPosition 3xfloat32 LE] [localRotation 4xfloat32 LE] [localScale 3xfloat32 LE]
     /// SHA-256 of the whole buffer, lowercase hex.
     /// </summary>
@@ -35,36 +36,64 @@ namespace MoodyBlues
     {
         /// <summary>
         /// Version of what the scene export contains. Folded into the scene hash so that a client
-        /// whose export gained data (v2: lightmaps, lighting extras, MOODYBLUES_scene) produces new scene
+        /// whose export gained data (v2: lightmaps, lighting extras, MOODYBLUES_scene; v3: shadow flags, subtractive shadow settings) produces new scene
         /// versions instead of matching the older, poorer GLB the backend holds for an unchanged scene.
         /// Bump it whenever the export's content changes.
         /// </summary>
-        public const int ExportFormatVersion = 2;
+        public const int ExportFormatVersion = 3;
 
         private const int TransformByteCount = 40; // 3 + 4 + 3 floats
 
-        /// <summary>The structural hash of the running scene, over its initial-walk ObjectIDs.</summary>
-        public static string ComputeSceneHash(MoodyBluesSessionManager sessionManager)
+        /// <summary>
+        /// The structural hash of a walk (<see cref="SceneWalk"/>): ObjectID n is the n-th node. The
+        /// running game and the editor export both hash their walk with this.
+        /// </summary>
+        public static string ComputeStructuralHash(string sceneName, IReadOnlyList<SceneWalk.Node> walk)
         {
-            var objectIds = sessionManager.InitialWalkObjectIds;
-            var transforms = new Transform[objectIds.Count];
-            for (int i = 0; i < objectIds.Count; i++)
+            // Full hierarchy path rather than the bare name. Two same-named siblings that swap
+            // order keep the same (name, id) pairs between runs, so a name-only hash would call
+            // the scene unchanged; their paths differ by sibling index, so this does not.
+            var paths = new string[walk.Count];
+            for (int i = 0; i < walk.Count; i++)
             {
-                sessionManager.TryGetTransform(objectIds[i], out transforms[i]);
+                SceneWalk.Node node = walk[i];
+                string step = node.Name + "[" + node.SiblingIndex + "]";
+                paths[i] = node.Parent < 0 ? step : paths[node.Parent] + "/" + step;
             }
 
-            return ComputeStructuralHash(SceneManager.GetActiveScene().name, objectIds, transforms);
-        }
+            int size = Encoding.UTF8.GetByteCount(sceneName) + 1;
+            for (int i = 0; i < walk.Count; i++)
+            {
+                size += Encoding.UTF8.GetByteCount(paths[i]) + 1; // path + \x00
+                size += 2;                                        // ObjectID
+                size += TransformByteCount;
+            }
 
-        /// <summary>
-        /// The structural hash for an editor-side walk (<see cref="SceneWalk"/>): ObjectID n is the
-        /// n-th transform, exactly as the running game assigns them.
-        /// </summary>
-        public static string ComputeStructuralHash(string sceneName, IReadOnlyList<Transform> walk)
-        {
-            var ids = new ushort[walk.Count];
-            for (int i = 0; i < ids.Length; i++) ids[i] = (ushort)(i + 1);
-            return ComputeStructuralHash(sceneName, ids, walk);
+            byte[] buffer = new byte[size];
+            int offset = 0;
+
+            offset += Encoding.UTF8.GetBytes(sceneName, 0, sceneName.Length, buffer, offset);
+            buffer[offset++] = 0x00;
+
+            for (int i = 0; i < walk.Count; i++)
+            {
+                string path = paths[i];
+                if (path.Length > 0)
+                {
+                    offset += Encoding.UTF8.GetBytes(path, 0, path.Length, buffer, offset);
+                }
+                buffer[offset++] = 0x00;
+
+                int id = i + 1;
+                buffer[offset++] = (byte)(id & 0xFF);
+                buffer[offset++] = (byte)((id >> 8) & 0xFF);
+
+                WriteTransform(walk[i], buffer, offset);
+                offset += TransformByteCount;
+            }
+
+            using var sha256 = SHA256.Create();
+            return ToLowerHex(sha256.ComputeHash(buffer));
         }
 
         /// <summary>
@@ -85,100 +114,20 @@ namespace MoodyBlues
 
         public static string HashText(string text) => HashBytes(Encoding.UTF8.GetBytes(text));
 
-        private static string ComputeStructuralHash(string sceneName, IReadOnlyList<ushort> objectIds, IReadOnlyList<Transform> transforms)
+        private static void WriteTransform(in SceneWalk.Node node, byte[] buffer, int offset)
         {
-
-            // Full hierarchy path rather than the bare name. Two same-named siblings that swap
-            // order keep the same (name, id) pairs between runs, so a name-only hash would call
-            // the scene unchanged; their paths differ by sibling index, so this does not.
-            var paths = new string[objectIds.Count];
-            for (int i = 0; i < objectIds.Count; i++)
-            {
-                paths[i] = transforms[i] != null ? BuildHierarchyPath(transforms[i]) : string.Empty;
-            }
-
-            int size = Encoding.UTF8.GetByteCount(sceneName) + 1;
-            for (int i = 0; i < objectIds.Count; i++)
-            {
-                size += Encoding.UTF8.GetByteCount(paths[i]) + 1; // path + \x00
-                size += 2;                                        // ObjectID
-                size += TransformByteCount;
-            }
-
-            byte[] buffer = new byte[size];
-            int offset = 0;
-
-            offset += Encoding.UTF8.GetBytes(sceneName, 0, sceneName.Length, buffer, offset);
-            buffer[offset++] = 0x00;
-
-            for (int i = 0; i < objectIds.Count; i++)
-            {
-                ushort id = objectIds[i];
-                string path = paths[i];
-
-                if (path.Length > 0)
-                {
-                    offset += Encoding.UTF8.GetBytes(path, 0, path.Length, buffer, offset);
-                }
-                buffer[offset++] = 0x00;
-
-                buffer[offset++] = (byte)(id & 0xFF);
-                buffer[offset++] = (byte)((id >> 8) & 0xFF);
-
-                if (transforms[i] != null)
-                {
-                    WriteTransform(transforms[i], buffer, offset);
-                }
-
-                // Destroyed/untracked objects leave the slot zeroed rather than shifting every
-                // later field, so one missing object can't change how the rest is interpreted.
-                offset += TransformByteCount;
-            }
-
-            using var sha256 = SHA256.Create();
-            return ToLowerHex(sha256.ComputeHash(buffer));
-        }
-
-        private static void WriteTransform(Transform t, byte[] buffer, int offset)
-        {
-            Vector3 position = t.localPosition;
-            Quaternion rotation = t.localRotation;
-            Vector3 scale = t.localScale;
-
             var span = new Span<byte>(buffer, offset, TransformByteCount);
             Span<float> floats = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(span);
-            floats[0] = position.x;
-            floats[1] = position.y;
-            floats[2] = position.z;
-            floats[3] = rotation.x;
-            floats[4] = rotation.y;
-            floats[5] = rotation.z;
-            floats[6] = rotation.w;
-            floats[7] = scale.x;
-            floats[8] = scale.y;
-            floats[9] = scale.z;
-        }
-
-        /// <summary>
-        /// "Root/Child/Grandchild", with each step's sibling index appended so identically named
-        /// siblings stay distinguishable.
-        /// </summary>
-        private static string BuildHierarchyPath(Transform t)
-        {
-            var sb = new StringBuilder(64);
-            BuildHierarchyPath(t, sb);
-            return sb.ToString();
-        }
-
-        private static void BuildHierarchyPath(Transform t, StringBuilder sb)
-        {
-            if (t.parent != null)
-            {
-                BuildHierarchyPath(t.parent, sb);
-                sb.Append('/');
-            }
-
-            sb.Append(t.name).Append('[').Append(t.GetSiblingIndex()).Append(']');
+            floats[0] = node.Position.x;
+            floats[1] = node.Position.y;
+            floats[2] = node.Position.z;
+            floats[3] = node.Rotation.x;
+            floats[4] = node.Rotation.y;
+            floats[5] = node.Rotation.z;
+            floats[6] = node.Rotation.w;
+            floats[7] = node.Scale.x;
+            floats[8] = node.Scale.y;
+            floats[9] = node.Scale.z;
         }
 
         private static string ToLowerHex(byte[] bytes)

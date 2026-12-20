@@ -27,6 +27,7 @@ namespace MoodyBlues
             _accumulator = new RingBufferAccumulator(capacity);
         }
 
+        public int Capacity => _accumulator.Capacity;
         public int FreeBytes => _accumulator.FreeBytes;
         public int ReadableBytes => _accumulator.ReadableBytes;
         public int EventCount => _eventSizes.Count;

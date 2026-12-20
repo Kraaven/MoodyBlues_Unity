@@ -13,7 +13,7 @@ MonoBehaviour:
   m_Name: MoodyBluesClientConfig
   m_EditorClassIdentifier: 
   developerId: IhppEHA3yFBRlYRi
-  backendBaseUrl: https://moodyblues.kraaven.net
+  backendBaseUrl: https://moodyblues-api.kraaven.net
   recordingEnabled: 1
   recordingMode: 1
   positionRange: 500

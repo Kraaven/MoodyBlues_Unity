@@ -36,11 +36,25 @@ namespace MoodyBlues
     /// </summary>
     public sealed class MoodyBluesStreamer : IDisposable
     {
-        // At least 256 KB, enough for the start-of-recording snapshot of roughly 13k changed
-        // objects while the socket is still connecting, and at least four messages, so a full
-        // message can be sending while the next ones fill. Larger snapshots fall back to the
-        // overflow handling in EventSendBuffer.TryWrite, which drops the oldest unsent events.
-        private const int MinRingBufferCapacity = 256 * 1024;
+        // At least 1 MB, enough for the start-of-recording snapshot of roughly 55k changed
+        // objects (19 bytes each) while the socket is still connecting, and at least four
+        // messages, so a full message can be sending while the next ones fill. Larger snapshots
+        // fall back to the overflow handling in EventSendBuffer.TryWrite, which drops the oldest
+        // unsent events.
+        private const int MinRingBufferCapacity = 1024 * 1024;
+
+        /// <summary>
+        /// How long a synchronous flush on buffer overflow may block the main thread. Past it the
+        /// socket is aborted (it is not draining), the overflow becomes a drop plus a resync request,
+        /// and the reconnect logic takes over.
+        /// </summary>
+        public static readonly TimeSpan OverflowFlushTimeout = TimeSpan.FromSeconds(1);
+
+        /// <summary>Longest a single connection attempt may take.</summary>
+        public static readonly TimeSpan ConnectAttemptTimeout = TimeSpan.FromSeconds(15);
+
+        /// <summary>Bound on the synchronous tail flush when the app is paused (see <see cref="FlushTailBlocking"/>).</summary>
+        public static readonly TimeSpan PauseFlushTimeout = TimeSpan.FromMilliseconds(500);
         private const int RingBufferMessages = 4;
 
         /// <summary>Default message size, used when no config is given.</summary>
@@ -82,12 +96,42 @@ namespace MoodyBlues
         private bool _resyncRequested;
         private bool _warnedDropping;
 
+        // True once BeginSession has been sent on the current socket. The socket reports Open as soon
+        // as the handshake completes, which can be a moment before ConnectAsync's continuation runs
+        // on the main thread; without this flag a LateUpdate flush in that gap would put capture
+        // data on the wire ahead of BeginSession.
+        private bool _ready;
+        private int _connectCount;
+
+        // When the pump's current send started; a send stuck for too long means a dead uplink.
+        private DateTime _sendStartedUtc;
+
+        /// <summary>
+        /// Set when the server closed the connection with a status that means the recording is over
+        /// (PolicyViolation: size/duration limit, storage full, paused, suspended; ProtocolError).
+        /// Null otherwise. The streamer is then Failed and must not be reconnected.
+        /// </summary>
+        public string TerminalCloseReason { get; private set; }
+
+        public bool IsTerminal => TerminalCloseReason != null;
+
+        /// <summary>The refusal was "session already ended" (HTTP 401): a fresh recording may be started.</summary>
+        public bool SessionSealed { get; private set; }
+
+#if UNITY_EDITOR
+        /// <summary>Events and bytes handed to the buffer so far (the runtime profiler's throughput figures).</summary>
+        internal long EnqueuedEvents { get; private set; }
+
+        internal long EnqueuedBytes { get; private set; }
+#endif
+
         public RecordingState State { get; private set; } = RecordingState.Connecting;
 
         /// <summary>Raised on the main thread whenever <see cref="State"/> changes.</summary>
         public event Action<RecordingState> StateChanged;
 
-        public bool IsConnected => _socket != null && _socket.State == WebSocketState.Open;
+        /// <summary>True when the socket is open and BeginSession has been sent on it, so data may flow.</summary>
+        public bool IsConnected => _ready && _socket != null && _socket.State == WebSocketState.Open;
 
         public MoodyBluesStreamer(Uri webSocketUri, string streamToken, float captureHz, int packetSize = DefaultPacketSize)
         {
@@ -124,8 +168,10 @@ namespace MoodyBlues
         /// </summary>
         public async Task<bool> ConnectAsync()
         {
-            if (_disposed) return false;
+            if (_disposed || IsTerminal) return false;
 
+            MoodyBluesNetworkGuard.Check(_webSocketUri);
+            _ready = false;
             _socket?.Dispose();
             _socket = new ClientWebSocket();
             if (!string.IsNullOrEmpty(_streamToken))
@@ -135,11 +181,28 @@ namespace MoodyBlues
 
             try
             {
-                await _socket.ConnectAsync(_webSocketUri, _socketToken);
+                // Bounded, or a dead network could hold the retry loop on one attempt for minutes.
+                using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(_socketToken);
+                connectCts.CancelAfter(ConnectAttemptTimeout);
+                await _socket.ConnectAsync(_webSocketUri, connectCts.Token);
             }
             catch (Exception ex)
             {
                 Debug.LogWarning($"MoodyBluesStreamer: connect to {_webSocketUri} failed - {ex.Message}");
+                int status = RefusedHttpStatus(_socket);
+
+                // The refused upgrade's HTTP status (ClientWebSocket.HttpStatusCode; 0 when there was
+                // no HTTP response). 401: the session is over (sealed). 403: the project is paused or
+                // suspended. Both end the recording; 507 (storage full) and the rest are retried.
+                if (status == 401)
+                {
+                    SessionSealed = true;
+                    MarkTerminal("the server has already ended this session (HTTP 401)");
+                }
+                else if (status == 403)
+                {
+                    MarkTerminal("the server refused the stream: the project is paused or suspended (HTTP 403)");
+                }
                 return false;
             }
 
@@ -149,6 +212,7 @@ namespace MoodyBlues
             {
                 var scratch = new byte[Serializer.BeginSessionSize];
                 int size = Serializer.SerializeBeginSession(_captureHz, scratch);
+                _sendStartedUtc = DateTime.UtcNow;
                 _inFlightSend = _socket.SendAsync(
                     new ArraySegment<byte>(scratch, 0, size),
                     WebSocketMessageType.Binary,
@@ -166,6 +230,16 @@ namespace MoodyBlues
             }
 
             _sendPumpRunning = false;
+            _ready = true;
+
+            // A send that completed is not a send that arrived, and events buffered while down may
+            // have been written to a connection that was already dead. Every reconnect therefore
+            // asks for a resync (transforms plus the session's lifecycle state).
+            _connectCount++;
+            if (_connectCount > 1)
+            {
+                _resyncRequested = true;
+            }
 
             Debug.Log($"MoodyBluesStreamer: connected to {_webSocketUri}, protocol v{Serializer.ProtocolVersion}.");
             SetState(RecordingState.Recording);
@@ -193,7 +267,7 @@ namespace MoodyBlues
                     WebSocketReceiveResult result = await _socket.ReceiveAsync(_receiveScratch, _socketToken);
                     if (result.MessageType == WebSocketMessageType.Close)
                     {
-                        Debug.Log("MoodyBluesStreamer: server closed the connection.");
+                        OnServerClosed(result.CloseStatus, result.CloseStatusDescription);
                         return;
                     }
                     // The server sends a one-byte KeepAlive every few seconds so proxies (Cloudflare)
@@ -206,6 +280,55 @@ namespace MoodyBlues
             {
                 Debug.LogWarning($"MoodyBluesStreamer: receive loop ended - {ex.Message}");
             }
+        }
+
+        /// <summary>
+        /// The server closed the connection. PolicyViolation (1008) and ProtocolError (1002) mean the
+        /// recording is over for good -- a session limit, full storage, a paused or suspended
+        /// project, a refused stream -- so reconnecting would only be refused or loop; everything
+        /// else (going away, abnormal closure) is treated as a lost connection and reconnects.
+        /// </summary>
+        private void OnServerClosed(WebSocketCloseStatus? status, string description)
+        {
+            if (status == WebSocketCloseStatus.PolicyViolation || status == WebSocketCloseStatus.ProtocolError)
+            {
+                string reason = string.IsNullOrEmpty(description) ? status.ToString() : description;
+                MarkTerminal($"the server ended this recording ({status}): {reason}");
+                try { _socket?.Abort(); } catch (Exception) { /* best effort */ }
+                return;
+            }
+
+            Debug.Log($"MoodyBluesStreamer: server closed the connection ({status?.ToString() ?? "no status"}).");
+        }
+
+        private static readonly System.Reflection.PropertyInfo HttpStatusProperty =
+            typeof(ClientWebSocket).GetProperty("HttpStatusCode");
+
+        /// <summary>
+        /// The HTTP status of a refused upgrade, 0 if unknown. ClientWebSocket.HttpStatusCode exists on
+        /// newer runtimes but not on every Unity scripting backend, so it is read by reflection; where
+        /// it is missing the 60 s reconnect window bounds a refusal instead. No exception text is parsed.
+        /// </summary>
+        private static int RefusedHttpStatus(ClientWebSocket socket)
+        {
+            try
+            {
+                return HttpStatusProperty != null ? Convert.ToInt32(HttpStatusProperty.GetValue(socket)) : 0;
+            }
+            catch (Exception)
+            {
+                return 0;
+            }
+        }
+
+        /// <summary>Marks the recording as over for good: one warning, state Failed, no reconnecting.</summary>
+        private void MarkTerminal(string reason)
+        {
+            if (IsTerminal) return;
+            TerminalCloseReason = reason;
+            _ready = false;
+            Debug.LogWarning($"MoodyBluesStreamer: {reason}. It will not reconnect; the backend keeps what it received.");
+            SetState(RecordingState.Failed);
         }
 
         #endregion
@@ -270,12 +393,26 @@ namespace MoodyBlues
             WriteToAccumulator(scratch);
         }
 
-        public void EnqueueInstantiateObject(ushort newObjectId, ushort templateObjectId, ushort parentObjectId, Vector3 position, Quaternion rotation, Vector3 scale, bool stampTime = true)
+        /// <summary>
+        /// Emits an InstantiateObject and returns the pose the receiver now holds, decoded from the
+        /// bytes just written. The caller must store it as the object's baseline: the receiver has the
+        /// quantized value, not the true float (and a clamped one when out of range, see
+        /// <see cref="TransformEncodeResult.HardClamped"/>).
+        /// </summary>
+        public TransformEncodeResult EnqueueInstantiateObject(ushort newObjectId, ushort templateObjectId, ushort parentObjectId, Vector3 position, Quaternion rotation, Vector3 scale, bool stampTime = true)
         {
             EnqueueTimeStampForLifecycleEvent(stampTime);
             Span<byte> scratch = stackalloc byte[Serializer.InstantiateObjectSize];
             Serializer.SerializeInstantiateObject(newObjectId, templateObjectId, parentObjectId, position, rotation, scale, scratch);
             WriteToAccumulator(scratch);
+
+            var result = new TransformEncodeResult
+            {
+                BytesWritten = Serializer.InstantiateObjectSize,
+                HardClamped = !Serializer.FitsTruePosition(position) || !Serializer.FitsTrueScale(scale),
+            };
+            Serializer.TryDecodeInstantiatePose(scratch, out result.Position, out result.Rotation, out result.Scale);
+            return result;
         }
 
         /// <summary>
@@ -388,10 +525,17 @@ namespace MoodyBlues
         /// </summary>
         private void WriteToAccumulator(ReadOnlySpan<byte> bytes)
         {
+#if UNITY_EDITOR
+            EnqueuedEvents++;
+            EnqueuedBytes += bytes.Length;
+#endif
             // A synchronous drain is only worth attempting when the socket can actually take it.
             if (_buffer.FreeBytes < bytes.Length + Serializer.MaxEventSize && !_sendPumpRunning && IsConnected)
             {
-                FlushSync();
+                // Bounded: a stalled uplink must not freeze the game. If the flush cannot make room
+                // in time the socket is aborted, and TryWrite below drops the oldest events, which
+                // requests the resync (OnEventsDropped).
+                FlushSync(OverflowFlushTimeout);
             }
 
             long droppedBefore = _buffer.DroppedEvents;
@@ -415,14 +559,18 @@ namespace MoodyBlues
                 Debug.LogWarning(
                     "MoodyBluesStreamer: the socket cannot keep up, so buffered events are being dropped. " +
                     "An absolute resync is queued so playback recovers after the gap. Reported once per " +
-                    "session; the total is in EndSession.");
+                    "recording; the total is in EndSession.");
             }
         }
 
         /// <summary>
-        /// True once (and then cleared) after events were dropped. The capture tick responds by
-        /// sending absolute transforms for everything, which re-anchors every object the gap
-        /// desynchronised.
+        /// True once (and then cleared) after events were dropped or the connection was
+        /// re-established. The capture tick responds by re-sending the session's state: absolute
+        /// transforms for everything, plus spawns, parents, deletes and visibility, which a drop or
+        /// a lost connection can lose just as well. The receiver treats all of it as idempotent.
+        ///
+        /// Call it only while connected: the request is consumed, and acting on it while the socket
+        /// is down would lose it.
         /// </summary>
         public bool ConsumeResyncRequest()
         {
@@ -430,6 +578,9 @@ namespace MoodyBlues
             _resyncRequested = false;
             return true;
         }
+
+        /// <summary>Test seam: asks for a resync.</summary>
+        internal void RequestResyncForTests() => _resyncRequested = true;
 
         #endregion
 
@@ -491,6 +642,7 @@ namespace MoodyBlues
                     {
                         if (!IsConnected || _shuttingDown) return; // finally still clears _sendPumpRunning
                         _buffer.BeginSend(chunk.Length);
+                        _sendStartedUtc = DateTime.UtcNow;
                         _inFlightSend = _socket.SendAsync(chunk, WebSocketMessageType.Binary, endOfMessage: true, _socketToken).AsTask();
                         await _inFlightSend;
 
@@ -520,27 +672,99 @@ namespace MoodyBlues
             }
         }
 
-        private void FlushSync()
+        /// <summary>
+        /// Sends the buffered chunks on the calling thread, giving up after <paramref name="budget"/> in
+        /// total. Returns true if everything buffered was sent (or there was nothing to send).
+        ///
+        /// A send that times out leaves the ClientWebSocket unusable, so it is aborted: the socket
+        /// state becomes Aborted, IsConnected turns false and the reconnect logic takes over. The
+        /// chunk of a send that did not complete is never released; it stays buffered and goes out
+        /// again after a reconnect (a duplicate at worst, which the reconnect resync repairs).
+        /// </summary>
+        private bool FlushSync(TimeSpan budget)
         {
+            DateTime deadline = DateTime.UtcNow + budget;
+
             while (TryPrepareNextChunk(out ReadOnlyMemory<byte> chunk))
             {
-                if (!IsConnected) return;
+                if (!IsConnected) return false;
 
+                TimeSpan remaining = deadline - DateTime.UtcNow;
+                if (remaining <= TimeSpan.Zero) return GiveUpFlush("the time budget ran out");
+
+                Task send = null;
                 try
                 {
-                    // Blocking is acceptable: this only runs on the rare overflow path and on
-                    // Dispose, and ClientWebSocket's I/O doesn't depend on Unity's main loop.
-                    _socket.SendAsync(chunk, WebSocketMessageType.Binary, endOfMessage: true, _socketToken)
-                        .GetAwaiter().GetResult();
+                    // Blocking is acceptable: this only runs on the rare overflow path and at
+                    // shutdown, and ClientWebSocket's I/O doesn't depend on Unity's main loop.
+                    send = _socket.SendAsync(chunk, WebSocketMessageType.Binary, endOfMessage: true, _socketToken).AsTask();
+                    if (!send.Wait(remaining)) return GiveUpFlush("the send did not complete in time", send);
                 }
                 catch (Exception ex)
                 {
-                    Debug.LogWarning($"MoodyBluesStreamer: synchronous flush failed - {ex.Message}");
-                    return;
+                    Debug.LogWarning($"MoodyBluesStreamer: synchronous flush failed - {ex.GetBaseException().Message}");
+                    return false;
                 }
 
                 _buffer.Release(chunk.Length);
             }
+
+            return true;
+        }
+
+        private bool GiveUpFlush(string why, Task pendingSend = null)
+        {
+            Debug.LogWarning(
+                $"MoodyBluesStreamer: synchronous flush gave up ({why}); the connection is not draining. " +
+                "Aborting it so it reconnects; unsent events stay buffered or are dropped and resynced.");
+            AbortSocket();
+
+            // Give the aborted send a moment to let go of the buffer it was reading.
+            try { pendingSend?.Wait(100); } catch (Exception) { /* faulted by the abort: expected */ }
+            return false;
+        }
+
+        /// <summary>Kills the socket without a close handshake. Pending operations fail; State becomes Aborted.</summary>
+        private void AbortSocket()
+        {
+            _ready = false;
+            try { _socket?.Abort(); } catch (Exception) { /* best effort */ }
+        }
+
+        /// <summary>
+        /// Aborts the socket if the pump's send has been on it longer than <paramref name="limit"/>:
+        /// a send that never completes would otherwise hold the connection (and, with it, the
+        /// keepalive and reconnect logic) forever. The failed send keeps its bytes buffered.
+        /// </summary>
+        public bool AbortIfSendStalled(TimeSpan limit)
+        {
+            if (_inFlightSend == null || _shuttingDown || !_sendPumpRunning) return false;
+            if (DateTime.UtcNow - _sendStartedUtc < limit) return false;
+
+            Debug.LogWarning($"MoodyBluesStreamer: a send has not completed in {limit.TotalSeconds:0}s; aborting the connection so it reconnects.");
+            AbortSocket();
+            return true;
+        }
+
+        /// <summary>
+        /// Sends the buffered tail now, blocking for at most <paramref name="bound"/>. For
+        /// OnApplicationPause(true), where the OS may suspend the app before an asynchronous send
+        /// finishes. Skipped while the pump has a send on the socket (it cannot be shared, and that
+        /// send carries the data anyway).
+        /// </summary>
+        public void FlushTailBlocking(TimeSpan bound)
+        {
+            if (_buffer.ReadableBytes <= 0 || _sendPumpRunning || _shuttingDown || !IsConnected) return;
+            FlushSync(bound);
+        }
+
+        /// <summary>Test seam: the ring buffer's size in bytes.</summary>
+        internal int BufferCapacityForTests => _buffer.Capacity;
+
+        /// <summary>Test seam: a copy of everything buffered and not yet sent, without sending or releasing it.</summary>
+        internal byte[] PeekBufferedForTests()
+        {
+            return _buffer.TryPrepareChunk(int.MaxValue, out ReadOnlyMemory<byte> chunk) ? chunk.ToArray() : Array.Empty<byte>();
         }
 
         private bool TryPrepareNextChunk(out ReadOnlyMemory<byte> chunk) =>
@@ -557,13 +781,16 @@ namespace MoodyBlues
         {
             try
             {
+                // One budget for the whole shutdown (in-flight send, final flush, close handshake),
+                // so a stalled uplink holds the main thread for closeTimeout in total, not per step.
+                DateTime deadline = DateTime.UtcNow + closeTimeout;
                 _shuttingDown = true;
                 if (WaitForInFlightSend(closeTimeout))
                 {
-                    FlushSync();
+                    FlushSync(RemainingUntil(deadline));
                 }
 
-                CloseSocketBlocking("StopStreaming", closeTimeout);
+                CloseSocketBlocking("StopStreaming", RemainingUntil(deadline));
             }
             catch (Exception ex)
             {
@@ -617,7 +844,7 @@ namespace MoodyBlues
             {
                 Debug.LogWarning(
                     "MoodyBluesStreamer: a send was still in progress at shutdown and did not finish in time; " +
-                    "the final flush (including EndSession) was skipped. The backend will mark the session as truncated.");
+                    "the final flush (including EndSession) was skipped. The backend will mark the recording as truncated.");
                 return false;
             }
 
@@ -671,7 +898,7 @@ namespace MoodyBlues
         {
             Debug.LogWarning(
                 $"MoodyBluesStreamer: {step} timed out while stopping. The backend's inactivity timeout " +
-                "will finalize the session instead.");
+                "will finalize the recording instead.");
             return false;
         }
 
@@ -694,7 +921,7 @@ namespace MoodyBlues
                 {
                     Debug.LogWarning(
                         "MoodyBluesStreamer: a send was still in progress at shutdown and did not finish in time; " +
-                        "the final flush (including EndSession) was skipped. The backend will mark the session as truncated.");
+                        "the final flush (including EndSession) was skipped. The backend will mark the recording as truncated.");
                     return false;
                 }
             }
@@ -733,13 +960,19 @@ namespace MoodyBlues
                 {
                     Debug.LogWarning(
                         "MoodyBluesStreamer: WebSocket close handshake timed out; forcing disposal. The " +
-                        "backend's inactivity timeout will finalize the session instead.");
+                        "backend's inactivity timeout will finalize the recording instead.");
                 }
             }
             catch (Exception ex)
             {
                 Debug.LogWarning($"MoodyBluesStreamer: CloseAsync failed - {ex.Message}");
             }
+        }
+
+        private static TimeSpan RemainingUntil(DateTime deadlineUtc)
+        {
+            TimeSpan remaining = deadlineUtc - DateTime.UtcNow;
+            return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
         }
 
         public void Dispose()

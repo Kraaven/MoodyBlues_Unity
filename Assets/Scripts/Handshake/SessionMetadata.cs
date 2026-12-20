@@ -25,7 +25,7 @@ namespace MoodyBlues
         {
             _label = Truncate(label, MaxStringLength, out bool truncated);
             if (truncated)
-                Debug.LogWarning($"MoodyBlues: the session label was longer than {MaxStringLength} characters and was truncated.");
+                Debug.LogWarning($"MoodyBlues: the recording label was longer than {MaxStringLength} characters and was truncated.");
         }
 
         public void AddTag(string tag)
@@ -34,7 +34,7 @@ namespace MoodyBlues
             if (_tags.Count >= MaxTags)
             {
                 if (!_warnedTagOverflow)
-                    Debug.LogWarning($"MoodyBlues: a session holds at most {MaxTags} tags; further tags were dropped.");
+                    Debug.LogWarning($"MoodyBlues: a recording holds at most {MaxTags} tags; further tags were dropped.");
                 _warnedTagOverflow = true;
                 return;
             }

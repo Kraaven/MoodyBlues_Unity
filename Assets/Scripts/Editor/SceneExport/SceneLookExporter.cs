@@ -35,7 +35,7 @@ namespace MoodyBlues
                 ["fog"] = Fog(),
                 ["sky"] = Sky(),
                 ["sun"] = Sun(ids),
-                ["lighting"] = new JObject { ["mixedMode"] = MixedMode(scene) },
+                ["lighting"] = Lighting(scene),
             };
 
             JObject post = PostExporter.Build();
@@ -61,6 +61,14 @@ namespace MoodyBlues
                 extras["static"] = true;
             }
 #endif
+
+            // Only what differs from Unity's defaults (casting On, receiving on) is written.
+            if (t.TryGetComponent(out Renderer renderer))
+            {
+                string casting = SceneLookMath.ShadowCastingName(renderer.shadowCastingMode);
+                if (casting != null) extras["shadowCasting"] = casting;
+                if (!renderer.receiveShadows) extras["receiveShadows"] = false;
+            }
 
             if (t.TryGetComponent(out MeshRenderer meshRenderer) &&
                 meshRenderer.lightmapIndex >= 0 && meshRenderer.lightmapIndex < FirstInvalidLightmapIndex &&
@@ -148,6 +156,24 @@ namespace MoodyBlues
             Light sun = RenderSettings.sun;
             if (sun != null && ids.TryGetValue(sun.transform, out ushort objectId)) return objectId;
             return JValue.CreateNull();
+        }
+
+        /// <summary>
+        /// The <c>lighting</c> member: the mixed mode and, for subtractive, what the shader of a subtractive scene needs
+        /// besides the lightmap: the shadow colour (linear, <c>RenderSettings.subtractiveShadowColor</c>) and the
+        /// distance (metres from the camera) past which the active URP asset draws no realtime shadow.
+        /// </summary>
+        private static JObject Lighting(Scene scene)
+        {
+            JToken mixedMode = MixedMode(scene);
+            var lighting = new JObject { ["mixedMode"] = mixedMode };
+            if (mixedMode.Type == JTokenType.String && (string)mixedMode == "subtractive")
+            {
+                lighting["subtractiveShadowColor"] = Rgb(RenderSettings.subtractiveShadowColor.linear);
+                float distance = PostExporter.ShadowDistance();
+                if (distance > 0f) lighting["shadowDistance"] = distance;
+            }
+            return lighting;
         }
 
         /// <summary>

@@ -14,8 +14,13 @@ namespace MoodyBlues
     /// </summary>
     public static class SceneIdentity
     {
+        /// <summary>Test seam: stands in for the scene asset's GUID, which a scene created in code does not have.</summary>
+        internal static string OverrideForTests;
+
         public static string GetCurrentSceneId()
         {
+            if (!string.IsNullOrEmpty(OverrideForTests)) return OverrideForTests;
+
 #if UNITY_EDITOR
             string path = SceneManager.GetActiveScene().path;
             string guid = AssetDatabase.AssetPathToGUID(path);

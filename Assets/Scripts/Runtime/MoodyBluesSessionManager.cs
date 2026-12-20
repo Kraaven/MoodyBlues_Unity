@@ -6,6 +6,8 @@ using UnityEngine.Jobs;
 using UnityEngine.SceneManagement;
 
 [assembly: System.Runtime.CompilerServices.InternalsVisibleTo("MoodyBlues.Tests.EditMode")]
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("MoodyBlues.Tests.PlayMode")]
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("MoodyBlues.EditorTools")]
 
 namespace MoodyBlues
 {
@@ -13,28 +15,31 @@ namespace MoodyBlues
     /// Walks the scene once at startup to assign every relevant Transform a permanent, never-reused
     /// ObjectID, then samples each tracked Transform at a fixed capture rate, diffs it against the
     /// last state sent, and streams the changes via MoodyBluesStreamer. Also the registry
-    /// MoodyBluesRuntimeManager uses to register/unregister runtime-spawned objects into the same
-    /// ID space. See Spec.md Sections 4-5.
+    /// ObjectEvents uses to register/unregister runtime-spawned objects into the same ID space.
+    /// See Spec.md Sections 4-5.
     ///
     /// Governing model (Spec.md Section 1): transform state is *polled* once per capture tick;
     /// every other event is *injected* the instant it happens, carrying its own TimeStamp. That is
-    /// why there is no runtime watching for spawns, deletes, or reparents -- the sanctioned
-    /// MoodyBluesRuntimeManager wrappers emit those directly.
+    /// why there is no runtime watching for spawns, deletes, or reparents -- ObjectEvents, called
+    /// around the real Unity call, emits those directly.
     /// </summary>
     /// <remarks>
-    /// Execution order 1000 puts this after every default-order script, which pins down two
-    /// otherwise ambiguous moments:
+    /// Execution order -32000 (the earliest Unity allows) makes Awake the first thing that runs
+    /// in the scene, before any game script. That is the moment the scene is walked, its
+    /// load-time state captured and its structural hash taken: all three see the scene exactly as
+    /// saved, which is what the editor export describes. A script that randomises a position,
+    /// spawns or destroys in Awake or Start therefore does not change the hash or the IDs; those
+    /// changes reach the receiver as ordinary events in the start-of-recording snapshot.
     ///
-    /// - Awake (the ID-assigning walk) sees the scene after any other Awake has spawned into or
-    ///   destroyed out of it, so the tracked set is whatever the game actually starts with.
-    /// - Start (which computes the scene hash and hands it to the handshake) samples transforms
-    ///   after every other Start has run. Without this, a script whose Start nudged an object
-    ///   could land either side of the hash depending on Unity's ordering, making the hash vary
-    ///   between runs of an unmodified scene and triggering pointless scene re-uploads.
+    /// Unity applies an execution order to every callback of a component, so the work that has
+    /// to run AFTER the game's scripts (the capture tick in LateUpdate, the auto start and the
+    /// deferred StartRecording calls in Start) lives in a small separate component,
+    /// <see cref="MoodyBluesTickDriver"/>, ordered at 1000 and added by Awake.
     ///
-    /// MoodyBluesRuntimeManager stays at -1000 so its prefab templates exist before the walk.
+    /// MoodyBluesRuntimeManager's prefab library is walked virtually from the prefab assets in
+    /// that same Awake; nothing is instantiated.
     /// </remarks>
-    [DefaultExecutionOrder(1000)]
+    [DefaultExecutionOrder(-32000)]
     public partial class MoodyBluesSessionManager : MonoBehaviour
     {
         /// <summary>
@@ -53,8 +58,8 @@ namespace MoodyBlues
         [Header("Config")]
         [SerializeField]
         [Tooltip("Optional per-scene settings (Assets > Create > MoodyBlues > Scene Config): recording mode, " +
-                 "scene export and quantization ranges. Without one, the defaults are used. The server " +
-                 "connection is set once for the project in MoodyBlues > Settings.")]
+                 "scene export and quantization ranges. Without one, the defaults are used. The record " +
+                 "key is set once for the project in MoodyBlues > Settings.")]
         private MoodyBluesClientConfig config;
 
         // Created in Awake when no config is assigned; destroyed with this component.
@@ -75,8 +80,8 @@ namespace MoodyBlues
 
         // ---- Identity -------------------------------------------------------------------------
         // Maintained synchronously, so every lookup works the instant RegisterTransform returns --
-        // before the next capture tick drains the pending queue below. SceneHasher depends on this
-        // during the Awake walk, which happens before any tick has run.
+        // before the next capture tick drains the pending queue below. The load-state capture
+        // depends on this during the Awake walk, which happens before any tick has run.
         private readonly Dictionary<Transform, ushort> _idByTransform = new();
         private readonly Dictionary<ushort, Transform> _transformById = new();
 
@@ -102,12 +107,10 @@ namespace MoodyBlues
         private readonly List<PendingRegistration> _pendingRegistrations = new();
         private readonly List<ushort> _pendingUnregistrations = new();
 
-        // IDs in the exact order RegisterTransform assigned them during the initial scene walk --
-        // SceneHasher relies on this order matching the backend's own walk. Snapshotted once
-        // Awake's walk finishes, before any runtime spawn can append to _registrationOrder.
+        // IDs in the order they were assigned, the initial walk first. Includes the virtual
+        // template IDs, which have no Transform.
         private readonly List<ushort> _registrationOrder = new();
-        private ushort[] _initialWalkObjectIds = System.Array.Empty<ushort>();
-        public IReadOnlyList<ushort> InitialWalkObjectIds => _initialWalkObjectIds;
+        private readonly HashSet<ushort> _virtualIds = new();
 
         private MoodyBluesStreamer DataStreamer;
         public MoodyBluesStreamer Streamer => DataStreamer;
@@ -136,6 +139,15 @@ namespace MoodyBlues
         /// <summary>Per-session encode diagnostics. Surfaced in EndSession.</summary>
         public (long DeltaPromotions, long RotationWidenings, long HardClamps) EncodeDiagnostics =>
             (_deltaPromotionCount, _rotationWidenCount, _hardClampCount);
+
+        // Hash of the scene's structure as taken in Awake; see TryInitializeScene.
+        private string _structuralHash;
+
+        /// <summary>The structural half of the scene hash, as walked in Awake.</summary>
+        internal string StructuralHash => _structuralHash;
+
+        /// <summary>The full scene hash the handshake sends.</summary>
+        internal string SceneHash => _sceneHash;
 
         private double CaptureInterval => 1.0 / Mathf.Max(1f, captureHz);
 
@@ -194,35 +206,85 @@ namespace MoodyBlues
             _sampled = new NativeList<SampledTransform>(InitialCapacity, Allocator.Persistent);
             _anyInvalid = new NativeArray<int>(1, Allocator.Persistent);
 
-            // Runs after MoodyBluesRuntimeManager's Awake (DefaultExecutionOrder -1000), so its
-            // PrefabInstanceLibrary templates are already in the hierarchy and get picked up here
-            // like any other scene object.
-            var walk = new List<Transform>(InitialCapacity);
-            SceneWalk.Collect(SceneManager.GetActiveScene(), walk);
-            foreach (Transform t in walk)
+            if (!TryInitializeScene())
             {
-                RegisterTransform(t);
+                _inert = true;
+                enabled = false;
+                return;
             }
 
-            _initialWalkObjectIds = _registrationOrder.ToArray();
+#if UNITY_EDITOR
+            MoodyBluesAudit.NotifySessionReady(this);
+#endif
+
+            // Separate component so the capture tick and the auto start still run after every
+            // other script's LateUpdate/Start; see the class remarks.
+            var driver = gameObject.AddComponent<MoodyBluesTickDriver>();
+            driver.hideFlags |= HideFlags.HideInInspector;
+            driver.Bind(this);
         }
 
-        private void Start()
+        /// <summary>
+        /// Walks the scene, assigns every ObjectID, and captures the load-time state and the scene
+        /// hash, all in the same instant: the first Awake, so before any game script ran. False
+        /// (after logging) if the scene cannot be recorded.
+        /// </summary>
+        private bool TryInitializeScene()
         {
-            if (_inert) return;
-            InitializeRecorder();
+            _sceneId = SceneIdentity.GetCurrentSceneId();
+            if (string.IsNullOrEmpty(_sceneId))
+            {
+                // Already logged by SceneIdentity. Without a scene ID the backend cannot file
+                // anything, so behave as if recording were switched off.
+                return false;
+            }
+
+            Scene scene = SceneManager.GetActiveScene();
+
+            // The prefab library is walked from the prefab assets, as if the templates sat under
+            // RuntimeManager/PrefabInstanceLibrary (the editor export builds them for real).
+            MoodyBluesRuntimeManager host = SceneWalk.FindLibraryHost(scene);
+            var walk = new List<SceneWalk.Node>(InitialCapacity);
+            SceneWalk.Collect(scene, walk, host != null ? host.transform : null, host != null ? host.Prefabs : null);
+
+            if (walk.Count > ushort.MaxValue)
+            {
+                Debug.LogError(
+                    $"MoodyBluesSessionManager: the scene has {walk.Count} objects, more than the {ushort.MaxValue} ObjectIDs " +
+                    "a recording can address. This scene is not recorded.");
+                return false;
+            }
+
+            for (int i = 0; i < walk.Count; i++)
+            {
+                ushort id = walk[i].IsVirtual ? ReserveVirtualId() : RegisterTransform(walk[i].Transform);
+                if (id != i + 1)
+                {
+                    Debug.LogError($"MoodyBluesSessionManager: ObjectID {id} was assigned where the walk expects {i + 1}. This scene is not recorded.");
+                    return false;
+                }
+            }
+
+            BuildTemplates(walk, host != null ? host.Prefabs : null);
+            CaptureLoadStates();
+
+            _structuralHash = SceneHasher.ComputeStructuralHash(scene.name, walk);
+            string contentHash = SceneContentHash.For(scene);
+            _sceneHash = SceneHasher.Combine(contentHash, _structuralHash);
+            return true;
         }
 
         /// <summary>
         /// Drives capture on an accumulator rather than a Unity timestep callback.
         ///
-        /// LateUpdate specifically: it runs after animation and after every Update, so it observes
+        /// LateUpdate specifically (driven by <see cref="MoodyBluesTickDriver"/>, ordered after every
+        /// other script): it runs after animation and after every Update, so it observes
         /// the transform state the frame actually rendered -- including physics interpolation --
         /// which is what the player saw and therefore what a replay should reproduce.
         /// </summary>
-        private void LateUpdate()
+        internal void Tick()
         {
-            if (_inert) return;
+            if (_inert || !isActiveAndEnabled) return;
 
             MoodyBluesLog.DrainOffThreadQueue(this);
             UpdateRecordingLifecycle();
@@ -246,7 +308,19 @@ namespace MoodyBlues
             _captureAccumulator -= interval;
             if (_captureAccumulator > interval) _captureAccumulator = interval;
 
+            TimedCaptureTick();
+        }
+
+        private void TimedCaptureTick()
+        {
+#if UNITY_EDITOR
+            CaptureTickCount++;
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
             CaptureTick();
+            LastCaptureTickMs = (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+#else
+            CaptureTick();
+#endif
         }
 
         /// <summary>
@@ -269,7 +343,10 @@ namespace MoodyBlues
             DrainPendingMutations();
         }
 
-        internal void CaptureTickForTests() => CaptureTick();
+        internal void CaptureTickForTests() => TimedCaptureTick();
+
+        /// <summary>Test seam: makes events go to <paramref name="streamer"/> as if a recording were running, without any connection.</summary>
+        internal void AttachStreamerForTests(MoodyBluesStreamer streamer) => DataStreamer = streamer;
 
         private void CaptureTick()
         {
@@ -280,79 +357,41 @@ namespace MoodyBlues
             if (DataStreamer == null) return;
             if (_transforms.length == 0) return;
 
-            // A dropped event breaks every affected object's delta chain, so the receiver's
-            // baselines are stale until something absolute re-anchors them. Only worth doing once
-            // the socket can actually carry the burst.
-            if (DataStreamer.ConsumeResyncRequest() && DataStreamer.IsConnected)
+            // A dropped event breaks every affected object's delta chain and can lose lifecycle
+            // events too (spawns, parents, deletes, visibility), and a completed send is not a
+            // delivered one. So every resync re-sends the absolute transforms and the session's
+            // state; the receiver treats all of it as idempotent. Connected first: the request is
+            // consumed, and taking it while the socket is down would lose it.
+            if (DataStreamer.IsConnected && DataStreamer.ConsumeResyncRequest())
             {
                 _forceAbsoluteThisTick = true;
+                ResendSessionState(DataStreamer);
+
                 Debug.LogWarning(
-                    $"MoodyBluesSessionManager: re-sending absolute transforms for {_transforms.length} object(s) " +
-                    "to recover from dropped events.");
+                    $"MoodyBluesSessionManager: re-sending the session state and absolute transforms for " +
+                    $"{_transforms.length} object(s) because events were dropped or the connection was re-established.");
+                Audit(AuditCategory.Tracking, AuditSeverity.Warning, "tracking:resync",
+                    $"Resync (events dropped or reconnected); re-sent session state and absolute transforms for {_transforms.length} object(s).");
             }
 
             if (RunDiffJob())
             {
                 // The job met a destroyed transform. Sweep, then sample again: removal swap-backs
                 // the capture arrays, so the indices the first pass wrote are stale. Rare enough
-                // (raw Destroy() on a tracked object) that the second pass is irrelevant.
+                // (an unhooked Destroy, or a delayed one) that the second pass is irrelevant.
                 SweepDestroyedTransforms();
                 if (_inert || _transforms.length == 0) return;
                 RunDiffJob();
             }
 
+#if UNITY_EDITOR
+            LastSampledTick = CaptureTickCount;
+#endif
             SerializeChangedTransforms();
             DataStreamer.FlushIfFull();
 
             _forceAbsoluteThisTick = false;
-
-#if UNITY_EDITOR
-            AuditParentsForBypassedReparents();
-#endif
         }
-
-#if UNITY_EDITOR
-        // Development-only. Catches gameplay code that reparented a tracked object with a raw
-        // Transform.SetParent instead of MoodyBluesRuntimeManager.SetObjectParent.
-        //
-        // Worth the scan because a bypassed reparent has no symptom: the object keeps reporting
-        // local-space deltas, they are simply measured in the wrong parent's space from then on,
-        // so the recording looks plausible and is wrong. Compiled out of player builds entirely --
-        // the sanctioned wrapper is the contract, this just helps you notice you broke it.
-        private readonly Dictionary<ushort, Transform> _lastKnownParent = new();
-        private int _parentAuditCountdown;
-
-        private void AuditParentsForBypassedReparents()
-        {
-            // Amortised to roughly once per second rather than every tick: it is a managed walk
-            // over the whole capture set, and a bypassed reparent is a code-level mistake that
-            // does not need sub-second detection.
-            if (--_parentAuditCountdown > 0) return;
-            _parentAuditCountdown = Mathf.Max(1, Mathf.RoundToInt(captureHz));
-
-            int count = _transforms.length;
-            for (int i = 0; i < count; i++)
-            {
-                Transform t = _transforms[i];
-                if (t == null) continue;
-
-                ushort id = _objectIds[i];
-                Transform parent = t.parent;
-
-                if (_lastKnownParent.TryGetValue(id, out Transform previous) && previous != parent)
-                {
-                    Debug.LogWarning(
-                        $"MoodyBluesSessionManager: ObjectID {id} ('{t.name}') changed parent from " +
-                        $"'{(previous == null ? "<scene root>" : previous.name)}' to " +
-                        $"'{(parent == null ? "<scene root>" : parent.name)}' without going through " +
-                        "MoodyBluesRuntimeManager.SetObjectParent. The receiver still thinks it is under " +
-                        "the old parent, so its recorded motion will be wrong from here on.");
-                }
-
-                _lastKnownParent[id] = parent;
-            }
-        }
-#endif
 
         /// <summary>Returns true if the job found a destroyed transform in the capture set.</summary>
         private bool RunDiffJob()
@@ -432,7 +471,21 @@ namespace MoodyBlues
             {
                 foreach (PendingRegistration pending in _pendingRegistrations)
                 {
-                    if (pending.Target == null) continue;
+                    if (pending.Target == null)
+                    {
+                        // Spawned and then destroyed with a raw Destroy before the first tick: it
+                        // never reached the capture set, so the sweep cannot see it. The receiver
+                        // still got its InstantiateObject (or will, in the snapshot), so say it died.
+                        // Skipped if the object was unregistered properly, which already told it.
+                        if (_transformById.ContainsKey(pending.ObjectId))
+                        {
+                            AuditDestroyedWithoutHook(pending.ObjectId, null);
+                            EmitDelete(pending.ObjectId);
+                            ForgetObject(pending.ObjectId, pending.Target);
+                        }
+                        continue;
+                    }
+
                     if (_indexById.ContainsKey(pending.ObjectId)) continue;
 
                     _indexById[pending.ObjectId] = _transforms.length;
@@ -488,12 +541,11 @@ namespace MoodyBlues
         }
 
         /// <summary>
-        /// Catches transforms destroyed without going through MoodyBluesRuntimeManager.DeleteObject.
+        /// Catches transforms destroyed without telling the recorder (ObjectEvents.Destroying), for
+        /// example a Destroy the hooks never saw, or a Destroy(go, delay) that has now run.
         ///
-        /// This is deliberately NOT development-only. DeleteObject now recurses the subtree, so the
-        /// sanctioned API unregisters everything it destroys -- but gameplay code calling
-        /// <c>Destroy()</c> directly stays possible, and a dead entry left in the capture set would
-        /// be sampled as garbage. The per-tick detection lives in <see cref="TransformDiffJob"/>
+        /// This is deliberately NOT development-only: a dead entry left in the capture set would
+        /// be sampled as garbage, and the receiver would never learn the object is gone. The per-tick detection lives in <see cref="TransformDiffJob"/>
         /// (<c>TransformAccess.isValid</c>), so this managed walk only runs on a tick where the job
         /// flagged one, or where the set is about to be read on the main thread (the start snapshot).
         /// </summary>
@@ -510,15 +562,11 @@ namespace MoodyBlues
                 }
 
                 ushort deadId = _objectIds[i];
-                Debug.LogWarning(
-                    $"MoodyBluesSessionManager: ObjectID {deadId} was destroyed without going through " +
-                    "MoodyBluesRuntimeManager.DeleteObject. Emitting DeleteObject so the recording stays " +
-                    "correct, but prefer the sanctioned API -- it also reports the object's descendants.");
+                AuditDestroyedWithoutHook(deadId, t);
 
-                DataStreamer?.EnqueueDeleteObject(deadId);
+                EmitDelete(deadId);
 
-                _transformById.Remove(deadId);
-                _idByTransform.Remove(t); // key is the destroyed wrapper; reference still matches
+                ForgetObject(deadId, t);
                 RemoveFromCaptureSet(deadId);
 
                 // Do NOT advance: RemoveAtSwapBack moved the last element into slot i.
@@ -554,11 +602,13 @@ namespace MoodyBlues
         {
             if (_warnedIdExhaustion) return;
             _warnedIdExhaustion = true;
+            Audit(AuditCategory.Tracking, AuditSeverity.Error, "tracking:ids",
+                $"The {ushort.MaxValue}-ObjectID space is exhausted; further objects are not recorded.");
             Debug.LogError(
                 $"MoodyBluesSessionManager: exhausted the {ushort.MaxValue}-ObjectID space for this " +
-                "session. Further objects will not be recorded. IDs are never reused, so a session " +
+                "recording. Further objects will not be recorded. IDs are never reused, so a recording " +
                 "that spawns and destroys continuously will eventually reach this -- pool and reuse " +
-                "spawned objects instead of destroying them, or shorten the session.");
+                "spawned objects instead of destroying them, or shorten the recording.");
         }
 
         /// <summary>
@@ -685,7 +735,7 @@ namespace MoodyBlues
 
         /// <summary>
         /// Assigns t a new, permanent ObjectID and queues it for per-tick sampling. Used for both
-        /// the initial scene walk and runtime spawns (see MoodyBluesRuntimeManager.InstantiateObject).
+        /// the initial scene walk and runtime spawns (see ObjectEvents).
         /// The ID and every lookup are live immediately; only entry into the sampling arrays is
         /// deferred to the next capture tick.
         /// </summary>
@@ -719,7 +769,7 @@ namespace MoodyBlues
             _transformById.Add(id, t);
             _registrationOrder.Add(id);
 
-            // Seed the baseline now, not at drain time. InstantiateObject carries the transform as
+            // Seed the baseline now, not at drain time. The InstantiateObject event carries the transform as
             // of this instant, so the first delta has to diff against this value -- seeding a
             // frame later would diff against wherever the object had already moved to.
             _pendingRegistrations.Add(new PendingRegistration(id, t, TrackedState.FromTransform(t)));
@@ -728,19 +778,14 @@ namespace MoodyBlues
         }
 
         /// <summary>
-        /// Stops tracking/sampling the given ObjectID. Does not destroy the GameObject or free the
-        /// ID for reuse; use MoodyBluesRuntimeManager.DeleteObject to also destroy it and emit
-        /// DeleteObject.
+        /// Stops tracking/sampling the given ObjectID. Does not destroy the GameObject, emit
+        /// anything or free the ID for reuse (ObjectEvents.Destroying does the emitting).
         /// </summary>
         public bool UnregisterObject(ushort id)
         {
             if (!_transformById.TryGetValue(id, out Transform t)) return false;
 
-            _transformById.Remove(id);
-            if (t != null) _idByTransform.Remove(t);
-#if UNITY_EDITOR
-            _lastKnownParent.Remove(id);
-#endif
+            ForgetObject(id, t);
 
             // Array removal is deferred so the capture set stays stable for the whole tick. The
             // object may therefore still be sampled once more this tick, which is harmless: it is
@@ -748,6 +793,39 @@ namespace MoodyBlues
             _pendingUnregistrations.Add(id);
             return true;
         }
+
+        /// <summary>
+        /// Drops every identity lookup for an object that is gone or going: the ID tables and the
+        /// spawn bookkeeping. <paramref name="t"/> may already be a destroyed wrapper; it is still
+        /// the dictionary's key.
+        /// </summary>
+        private void ForgetObject(ushort id, Transform t)
+        {
+            _transformById.Remove(id);
+            if ((object)t != null) _idByTransform.Remove(t);
+            ForgetSpawn(id);
+#if UNITY_EDITOR
+            _expectedDeaths.Remove(id);
+#endif
+        }
+
+        /// <summary>A virtual template node: it takes the next ObjectID but has no Transform.</summary>
+        private ushort ReserveVirtualId()
+        {
+            if (_nextObjectId > ushort.MaxValue)
+            {
+                WarnIdsExhausted();
+                return 0;
+            }
+
+            ushort id = (ushort)_nextObjectId++;
+            _registrationOrder.Add(id);
+            _virtualIds.Add(id);
+            return id;
+        }
+
+        /// <summary>True for the ID of a prefab-library template node. It is never sampled or deleted.</summary>
+        internal bool IsVirtualTemplateId(ushort id) => _virtualIds.Contains(id);
 
         public bool TryGetTransform(ushort id, out Transform transform)
         {
@@ -761,7 +839,7 @@ namespace MoodyBlues
         /// <summary>
         /// Immediately checks whether id's current transform differs from LastSent*, and if so sends
         /// an authoritative True* event and updates LastSent* to match. Call this right after
-        /// reactivating an object that was hidden (see MoodyBluesRuntimeManager.ObjectSetActive) --
+        /// reactivating an object that was hidden (see ObjectEvents.ActiveChanged) --
         /// hidden objects aren't sampled, so LastSent* is stale by definition. Sends nothing if
         /// nothing changed.
         /// </summary>
@@ -770,7 +848,7 @@ namespace MoodyBlues
             if (DataStreamer == null) return;
 
             // Not yet in the capture set means it was registered this frame and the pending queue
-            // hasn't drained. Nothing to resync: InstantiateObject already carried this exact
+            // hasn't drained. Nothing to resync: the InstantiateObject event already carried this exact
             // transform, so the baseline is current.
             if (!_indexById.TryGetValue(id, out int index)) return;
 
@@ -805,11 +883,14 @@ namespace MoodyBlues
                 if (!_warnedPromotion)
                 {
                     _warnedPromotion = true;
+                    Audit(AuditCategory.Tracking, AuditSeverity.Warning, "tracking:promotion",
+                        "An object moved further in one tick than the delta range covers, so an absolute event was sent. Widen the delta ranges to save bytes.",
+                        objectId: objectId);
                     Debug.LogWarning(
                         $"MoodyBluesSessionManager: ObjectID {objectId} moved further in one capture tick than the " +
                         "configured delta range covers, so an absolute event was sent instead. Correctness is " +
                         "preserved, but widening the delta ranges on MoodyBluesClientConfig will cut bytes. " +
-                        "Reported once per session; the total is in EndSession.");
+                        "Reported once per recording; the total is in EndSession.");
                 }
             }
 
@@ -824,17 +905,20 @@ namespace MoodyBlues
                 if (!_warnedHardClamp)
                 {
                     _warnedHardClamp = true;
+                    Audit(AuditCategory.Tracking, AuditSeverity.Error, "tracking:clamp",
+                        "An object is outside the configured absolute position/scale range; its recorded transform is wrong. Raise positionRange/scaleMax.",
+                        objectId: objectId);
                     Debug.LogError(
                         $"MoodyBluesSessionManager: ObjectID {objectId} is outside the configured absolute " +
                         "position/scale range, which no promotion can fix -- its recorded transform WILL be wrong. " +
-                        "Raise positionRange/scaleMax on MoodyBluesClientConfig. Reported once per session.");
+                        "Raise positionRange/scaleMax on MoodyBluesClientConfig. Reported once per recording.");
                 }
             }
         }
 
         /// <summary>
         /// Emits a ReparentObject for a tracked object and re-baselines it. Called by
-        /// MoodyBluesRuntimeManager.SetObjectParent *after* the actual SetParent, so the local
+        /// ObjectEvents.ParentChanged *after* the actual SetParent, so the local
         /// transform read here is already the recomputed one the receiver needs.
         /// </summary>
         public void EmitReparent(ushort id, ushort newParentObjectId)
@@ -845,17 +929,23 @@ namespace MoodyBlues
             TransformEncodeResult encoded = DataStreamer.EnqueueReparentObject(
                 id, newParentObjectId, t.localPosition, t.localRotation, t.localScale);
 
+            _sessionReparented.Add(id);
             AccumulateEncodeDiagnostics(encoded, id);
-
-#if UNITY_EDITOR
-            // This reparent went through the sanctioned wrapper; tell the bypass audit so it does
-            // not report it as a raw SetParent on its next pass.
-            _lastKnownParent[id] = t.parent;
-#endif
 
             // Re-baseline, or the first delta after the reparent would be measured against the
             // old parent's space.
             SetBaseline(id, TrackedState.From(encoded));
+        }
+
+        /// <summary>
+        /// A spawn root's InstantiateObject was just written (live spawn): stores the pose the
+        /// receiver decoded as its baseline, so the first delta is measured from what it holds and
+        /// not from the true float, and counts a position/scale outside the configured range.
+        /// </summary>
+        internal void OnSpawnEncoded(ushort rootId, in TransformEncodeResult encoded)
+        {
+            AccumulateEncodeDiagnostics(encoded, rootId);
+            SetBaseline(rootId, TrackedState.From(encoded));
         }
 
         // ---- Shutdown -------------------------------------------------------------------------
@@ -887,6 +977,7 @@ namespace MoodyBlues
 
             _idByTransform.Clear();
             _transformById.Clear();
+            ClearSpawnRegistry();
             _indexById.Clear();
             _pendingRegistrations.Clear();
             _pendingUnregistrations.Clear();

@@ -21,8 +21,7 @@ namespace MoodyBlues.Playground
             if (door.ConsumeKey)
             {
                 player.Drop();
-                if (MoodyBluesRuntimeManager.Instance != null) MoodyBluesRuntimeManager.Instance.DeleteObject(held.gameObject);
-                else Destroy(held.gameObject);
+                Destroy(held.gameObject);
             }
         }
     }

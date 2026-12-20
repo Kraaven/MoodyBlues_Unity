@@ -15,7 +15,7 @@ namespace MoodyBlues.EditorTools
     /// MoodyBlues menu. For one scene it:
     ///
     /// 1. opens the scene as saved on disk;
-    /// 2. builds the prefab template library exactly as MoodyBluesRuntimeManager.Awake does;
+    /// 2. builds the prefab template library for real (the running game walks the prefab assets instead, to the same IDs);
     /// 3. assigns ObjectIDs with the same walk as the running game (SceneWalk);
     /// 4. computes the scene hash and exports the GLB;
     /// 5. destroys the templates, and later restores the scenes that were open;
@@ -230,30 +230,31 @@ namespace MoodyBlues.EditorTools
                 return null;
             }
 
-            // The running game builds the library in Awake, which only runs on an active object.
-            MoodyBluesRuntimeManager runtime = FindInScene<MoodyBluesRuntimeManager>(scene);
+            // The running game walks the prefab library virtually; the export builds it for real,
+            // because the GLB needs the templates. Same host, same order, so the same IDs.
+            MoodyBluesRuntimeManager runtime = SceneWalk.FindLibraryHost(scene);
             GameObject library = null;
             try
             {
-                if (runtime != null && runtime.gameObject.activeInHierarchy)
+                if (runtime != null)
                 {
-                    library = MoodyBluesRuntimeManager.BuildTemplateLibrary(runtime.transform, runtime.Prefabs, new List<GameObject>());
+                    library = MoodyBluesRuntimeManager.BuildTemplateLibrary(runtime.transform, runtime.Prefabs);
                 }
 
-                var walk = new List<Transform>();
-                SceneWalk.Collect(scene, walk);
-                if (walk.Count > ushort.MaxValue)
+                var nodes = new List<SceneWalk.Node>();
+                SceneWalk.Collect(scene, nodes);
+                if (nodes.Count > ushort.MaxValue)
                 {
-                    Debug.LogWarning($"MoodyBlues: '{scene.name}' has {walk.Count} objects, more than the {ushort.MaxValue} ObjectIDs a recording can address.");
+                    Debug.LogWarning($"MoodyBlues: '{scene.name}' has {nodes.Count} objects, more than the {ushort.MaxValue} ObjectIDs a recording can address.");
                     return null;
                 }
 
-                var ids = new Dictionary<Transform, ushort>(walk.Count);
-                for (int i = 0; i < walk.Count; i++) ids[walk[i]] = (ushort)(i + 1);
+                var ids = new Dictionary<Transform, ushort>(nodes.Count);
+                for (int i = 0; i < nodes.Count; i++) ids[nodes[i].Transform] = (ushort)(i + 1);
 
                 string sceneHash = SceneHasher.Combine(
                     SceneContentHashEditor.Compute(scene.path),
-                    SceneHasher.ComputeStructuralHash(scene.name, walk));
+                    SceneHasher.ComputeStructuralHash(scene.name, nodes));
 
                 byte[] glb = SceneGltfExporter.Export(scene, ids);
 
@@ -267,7 +268,7 @@ namespace MoodyBlues.EditorTools
                 };
                 Save(saved, glb);
 
-                Debug.Log($"MoodyBlues: exported '{scene.name}' ({glb.Length / 1024} KB, {walk.Count} objects, hash {sceneHash.Substring(0, 12)}).");
+                Debug.Log($"MoodyBlues: exported '{scene.name}' ({glb.Length / 1024} KB, {nodes.Count} objects, hash {sceneHash.Substring(0, 12)}).");
                 return saved;
             }
             finally

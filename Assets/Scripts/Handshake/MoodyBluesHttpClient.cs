@@ -138,17 +138,17 @@ namespace MoodyBlues
             switch (status)
             {
                 case 401:
-                    return "The key was not recognised; it may have been rotated. Paste the current connection string from the " +
+                    return "The key was not recognised; it may have been rotated. Paste the current key from the " +
                            "project page of the dashboard into MoodyBlues > Settings." + detail;
                 case 403:
                     return "The server refused this request. Either recording is paused for this project (resume it on the " +
                            "project page of the dashboard), or the key is the wrong kind: recording needs the record key (mbr_...), " +
                            "scene uploads the upload key (mbu_...)." + detail;
                 case 429:
-                    return "This project has reached its session limit (too many recordings at once, or too many today). " +
+                    return "This project has reached its recording limit (too many recordings at once, or too many today). " +
                            "Nothing is recorded now; try again later, or ask the project owner to raise the limit." + detail;
                 case 507:
-                    return "This project's storage is full, so the server cannot accept new recordings. Delete old sessions or " +
+                    return "This project's storage is full, so the server cannot accept new recordings. Delete old recordings or " +
                            "scenes on the dashboard to free space." + detail;
                 default:
                     return detail.Length > 0 ? detail.TrimStart() : "";
@@ -160,6 +160,7 @@ namespace MoodyBlues
         /// <summary>Sends the request and completes when it is done, on the main thread.</summary>
         public static Task SendAsync(UnityWebRequest request)
         {
+            MoodyBluesNetworkGuard.Check(new Uri(request.url));
             var tcs = new TaskCompletionSource<bool>();
             UnityWebRequestAsyncOperation op = request.SendWebRequest();
             op.completed += _ => tcs.TrySetResult(true);

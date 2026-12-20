@@ -20,9 +20,10 @@ Implementing files:
   sender-side decode that keeps baselines in step with the receiver), `TransformEventDispatcher`
   (event selection), `RingBufferAccumulator` and `EventSendBuffer` (the outgoing buffer, Section
   8.3 and 8.4), `MoodyBluesStreamer` (the socket).
-- `Assets/Scripts/Runtime/`: `MoodyBluesSessionManager` (and its `.Recording.cs` half),
-  `MoodyBluesMaintenanceSystem`, `MoodyBluesRuntimeManager`, `MoodyBluesLog`, `SceneWalk`,
-  `TransformDiffJob`, `TransformTracking`.
+- `Assets/Scripts/Runtime/`: `MoodyBluesSessionManager` (and its `.Recording.cs` and `.Spawns.cs`
+  halves), `MoodyBluesTickDriver`, `MoodyBluesMaintenanceSystem`, `MoodyBluesRuntimeManager`,
+  `MoodyBluesPrefabLibrary`, `PrefabTemplate`, `MoodyBluesObjects` and `ObjectEvents` (the object
+  hooks), `MoodyBluesLog`, `SceneWalk`, `TransformDiffJob`, `TransformTracking`.
 - `Assets/Scripts/Handshake/` (`MoodyBluesHttpClient`, `HandshakeContracts`, `SceneHasher`,
   `SceneContentHash`, `SceneIdentity`) and, Editor only, `Assets/Scripts/Editor/`
   (`MoodyBluesUploadClient`, `MoodyBluesUploadKey`, `MoodyBluesSceneExport`) and
@@ -49,10 +50,11 @@ Everything else in this document follows from two rules:
 > **Everything else is injected.** Spawns, deletes, reparents, visibility changes and session
 > boundaries are written the moment they happen, each carrying its own `TimeStamp`.
 
-The second rule is why there is no runtime watching for those things. The client exposes
-sanctioned wrappers (`MoodyBluesRuntimeManager.InstantiateObject` / `DeleteObject` /
-`ObjectSetActive` / `SetObjectParent`) which perform the GameObject operation *and* emit the
-matching event, so no per-frame scanning is needed to notice that they happened.
+The second rule is why there is no runtime watching for those things. At compile time the client
+rewrites calls to `Object.Instantiate`, `Object.Destroy`, `GameObject.SetActive` and
+`Transform.SetParent` (and their overloads) into hooks (`MoodyBluesObjects`) that perform the
+Unity operation *and* emit the matching event, so no per-frame scanning is needed to notice that
+they happened.
 
 The practical consequence for a decoder: a `TimeStamp` applies to every event after it until the
 next `TimeStamp`. A tick with transform changes emits one `TimeStamp` followed by that tick's
@@ -119,13 +121,14 @@ skip the event, because it cannot know its length -- see Section 10.3.
 
 IDs are assigned two ways:
 
-1. **Initial scene walk**, once, during `Awake` (`SceneWalk`). The client depth-first-walks every
+1. **Initial scene walk**, once, in the `Awake` of `MoodyBluesSessionManager` (`SceneWalk`), which
+   runs before every other script's `Awake` (Section 13.1). The client depth-first-walks every
    root GameObject of the active scene and assigns the next ID to **every** Transform it visits,
-   static or not. This includes the inactive prefab template instances (Section 6.6). Two
-   subtrees are skipped because they exist in only one of Editor and Player, and would shift
-   every later ID: the build-time scene-identity holder (Player only), and objects tagged
-   `EditorOnly` (stripped from Players).
-2. **Runtime spawn** (`InstantiateObject`), which assigns the clone's root and each of its
+   static or not. This includes the prefab templates (Section 6.6), which are reserved IDs with
+   no live object behind them. Two subtrees are skipped because they exist in only one of Editor
+   and Player, and would shift every later ID: the build-time scene-identity holder (Player
+   only), and objects tagged `EditorOnly` (stripped from Players).
+2. **Runtime spawn** (`InstantiateObject`, Section 6.2), which assigns the clone's root and each of its
    descendants the next IDs, as one consecutive block in walk order (Section 6.2).
 
 **The event stream never carries geometry.** A decoder is expected to hold a separate static
@@ -292,7 +295,10 @@ template node's local transform and active state; the event itself carries only 
   client refuses rather than registering a block that does not line up.
 
 The block is always consecutive: if the ID space cannot hold all `k+1` IDs, nothing is
-registered and the spawn is not recorded.
+registered and the spawn is not recorded. Only clones of a prefab in the scene's prefab library
+(Section 6.6), or of a live spawn that still has its template's shape, are recorded; a clone of
+any other object, or of a prefab outside the library, is not. When a clone's `Awake` spawns
+again, the outer clone is registered first and gets the lower IDs.
 
 #### DeleteObject -- id 28, 3 bytes
 
@@ -383,9 +389,12 @@ which is the scene export's pose unless the snapshot re-sent it.
 3. **Range overflow (promotion).** If a delta cannot be represented in its range, the whole event
    is promoted to the `True*` variant covering the same properties, rather than clamped. See
    Section 10.2 -- this is a correctness requirement, not an optimisation.
-4. **Recovery from dropped events.** If the client had to drop or refuse events (Section 8.4),
-   the delta chain is broken for every affected object, so absolute transforms are re-sent for all
-   tracked objects once the socket is healthy again.
+4. **Recovery from dropped events or a reconnect.** If the client had to drop or refuse events
+   (Section 8.4), or the connection was re-established (a completed send is not a delivered one),
+   the delta chain is broken for every affected object and lifecycle events may be missing too. So
+   every resync re-sends absolute transforms for all tracked objects and the session's lifecycle
+   state (Section 8.6), once the socket is healthy again (never while it is down: the request
+   waits).
 5. **Start-of-recording snapshot.** Objects that moved since the scene loaded get one
    `TrueTransform` at the start of each recording (Section 8.5).
 
@@ -405,14 +414,24 @@ would be recorded at the range's ceiling speed.
 
 ### 6.6 Prefab template library
 
-On startup, before the initial scene walk, the client instantiates one inactive instance per
-configured prefab under a `PrefabInstanceLibrary` GameObject, so each template receives a normal,
-permanent ObjectID like any other scene object. Templates are never shown, moved, or otherwise
-referenced on the wire -- only as the `TemplateObjectID` inside `InstantiateObject`.
+The scene's prefab library (a `MoodyBluesPrefabLibrary` asset, referenced by the scene's
+`MoodyBluesRuntimeManager`) lists the prefabs the scene can spawn, in a fixed order. The initial
+scene walk adds it as an inactive `PrefabInstanceLibrary` node, the last child of the first
+`MoodyBluesRuntimeManager` (in scene order) that is active in the hierarchy, with one subtree per
+prefab, in library order, the root named after the prefab. Every node takes an ObjectID like any
+other scene object, so each template receives a normal, permanent ID. Templates are never shown,
+moved, or otherwise referenced on the wire -- only as the `TemplateObjectID` inside
+`InstantiateObject`.
 
-A decoder needs them (as geometry) from the scene export precisely so `InstantiateObject` can
-reference them. The editor-side export (Section 13.3) builds the same library the same way, so its
-templates get the same ObjectIDs as in the running game.
+The templates are **virtual** in the running game: nothing is instantiated. The client reserves
+the IDs and reads each template's structure (names, child counts, local poses, active states) from
+the prefab asset. A scene with no library has no template nodes.
+
+A decoder needs the templates (as geometry) from the scene export precisely so
+`InstantiateObject` can reference them. The editor-side export (Section 13.3) builds the same
+library for real, in the same order under the same host, so its templates get the same ObjectIDs,
+paths and poses as in the running game. Adding or removing a library prefab renumbers every
+object after it, like any other scene edit (Section 5.1).
 
 ### 6.7 Log -- id 33, 32 bytes (no envelope)
 
@@ -577,7 +596,7 @@ and there are now two independent triggers.
 
 ### 8.3 The ring buffer
 
-Events are serialized directly into a circular buffer of `max(256 KB, 4 x PacketSize)` bytes
+Events are serialized directly into a circular buffer of `max(1 MB, 4 x PacketSize)` bytes
 (`RingBufferAccumulator`). An event is never allowed to straddle the end of the buffer: when one
 would, the leftover tail is stamped with a **skip marker** (byte `0`) and the write cursor wraps.
 The reader steps over that padding.
@@ -593,7 +612,8 @@ reaches the wire.
 
 A write needs the event's size plus `Serializer.MaxEventSize` bytes of headroom to be free. If it
 is not, the client first tries to drain synchronously (only when connected and no send is
-running), and otherwise makes room as follows. It never throws and never blocks the game.
+running; at most 1 s in total, after which the stalled socket is aborted so it reconnects and
+nothing unsent is released), and otherwise makes room as follows. It never throws.
 
 - **No send in flight** (socket down, or between sends): the **oldest** buffered events are
   dropped from the front until the new event fits, and each is counted in `DroppedEvents`.
@@ -619,8 +639,9 @@ Each recording gets a fresh handshake (new `sessionId`), a fresh connection, and
 
 **Modes** (`MoodyBluesClientConfig.RecordingMode`):
 
-- *Start Recording on Load* -- a recording starts in `Start` and ends when the component is
-  disabled or destroyed.
+- *Start Recording on Load* -- a recording starts in the `Start` of `MoodyBluesTickDriver`
+  (after every other script's `Start`) and ends when the component is disabled or destroyed.
+  A `StartRecording` call made earlier waits for the same moment.
 - *Custom Recording Control* -- nothing records until game code calls
   `MoodyBluesSessionManager.StartRecording`, and it ends at `StopRecording`. Recommended on Quest
   and mobile, calling `StopRecording` from `OnApplicationPause(true)`, because the OS may kill a
@@ -640,38 +661,82 @@ at that moment, it waits for the reconnect (starting one if none is running) and
 only once the server has acknowledged the close; the server acknowledges only after storing every
 earlier message.
 
+**Snapshot order.** Spawns, then reparents (spawns waiting for a later spawn, then every
+surviving load-time object whose parent changed), then deletes (topmost dead load-time objects,
+spawn children destroyed while idle), then moves, then visibility. The receiver's `DeleteObject`
+cascades through its own parent links, so a survivor detached from a folder before the folder was
+destroyed (`DetachChildren(); Destroy(folder)`) must be reparented first or it dies with the
+folder; a spawn must exist before something is reparented under it. A dead object needs no
+reparent: nothing changes a dead object's parent on the receiver, so its topmost dead ancestor's
+delete reaches it. Spawn baselines are the pose the receiver decoded from the `InstantiateObject`
+(a position or scale outside the range counts as a hard clamp), not the true float.
+
 **While not recording,** the capture tick only maintains the capture set: no diffing, no events.
-The sanctioned wrappers in `MoodyBluesRuntimeManager` still spawn, delete, reparent and toggle
-objects; they simply emit nothing.
+The object hooks still register spawns and destroys; they simply emit nothing, and the next
+snapshot describes them.
 
 **The snapshot.** Every session's receiver starts from the scene export, which describes the
-scene as it was in `Start`. The snapshot is what takes it from there to the scene as it is when
+scene as saved, which is the state the client captures at load (the session manager's `Awake`). The snapshot is what takes it from there to the scene as it is when
 the recording starts. It is a single `TimeStamp` (which becomes the session's time 0) followed
 by, in this order:
 
-1. `DeleteObject` for every object tracked at `Start` that no longer exists -- topmost only, as
-   in Section 10.1.
+1. `DeleteObject` for every object tracked at load that no longer exists -- topmost only, as
+   in Section 10.1. Template IDs (Section 6.6) are not objects and are never deleted.
 2. `InstantiateObject` for every live spawn root, in ascending ObjectID order, each followed by
    its children's corrections as in Section 6.2 (children are created by their root's event and
    never get one of their own). A spawn whose parent is a later spawn is created at the scene root
    with its world transform, and reparented in step 3.
 3. `ReparentObject` for those spawns, for spawn children whose parent is no longer their template
-   parent, and for objects tracked at `Start` whose parent has changed. Then `DeleteObject` for
+   parent, and for objects tracked at load whose parent has changed. Then `DeleteObject` for
    spawn children destroyed since they spawned.
-4. `TrueTransform` for objects tracked at `Start` whose local transform has changed, by the
+4. `TrueTransform` for objects tracked at load whose local transform has changed, by the
    change gate of Section 9.1 (objects reparented in step 3 already carried theirs).
-5. `ShowObject` / `HideObject` for objects tracked at `Start` whose active state changed, and
+5. `ShowObject` / `HideObject` for objects tracked at load whose active state changed, and
    `HideObject` for inactive spawn roots.
 
 After the snapshot each object's delta baseline is what the receiver now holds: the encoded value
-for objects the snapshot sent, the export pose for the rest. A recording started straight after
-`Start` therefore has an empty snapshot apart from its `TimeStamp`.
+for objects the snapshot sent, the export pose for the rest. A recording started before anything
+changed the scene therefore has an empty snapshot apart from its `TimeStamp`.
 
 The snapshot is written before the socket is open, so the ring buffer has to hold it (Section
 12); a scene with more changed objects than fit falls back to the backpressure rules of Section
 8.4.
 
 ---
+
+### 8.6 Connection loss, reconnect and pause
+
+A lost connection is retried for 60 s of real time, waiting 1, 2, 4, 8 s and then 8 s between
+attempts; the backend keeps a session open for 60 s without a message. Each attempt is bounded
+(15 s), and a send stuck for 15 s aborts the socket. Every reconnect sends `BeginSession` first
+and then asks for a resync, taken by the next capture tick once connected. Dropped events
+(Section 8.4) ask for the same resync, since they can lose lifecycle events too:
+
+- absolute transforms for every tracked object, and
+- the session's lifecycle state again, in snapshot order: `InstantiateObject` for every live spawn
+  (the backend ignores a repeat of a known id and template whole, and creates one it never got),
+  `ReparentObject` for every spawn and every object reparented this session (absolute pose and
+  parent), `DeleteObject` for every object deleted this session (spawns that died during the
+  outage included), and explicit `ShowObject`/`HideObject` for every spawn and every object whose
+  visibility changed this session. Repeats are no-ops or restatements on the backend.
+
+Unrecoverable: events lost to overflow before the reconnect (counted in `DroppedEvents`), a spawn
+that was created and destroyed entirely while its events were lost, spawn children detached from
+a root that has since been destroyed, and a delete that reached the backend before a lost
+reparent of one of the deleted object's descendants.
+
+**Terminal closes.** A server close with 1008 (PolicyViolation: session limit, storage full,
+paused, suspended) or 1002 (ProtocolError) ends the recording: one warning with the server's
+reason, state `Failed`, no reconnect. 1013 and everything else reconnect. A refused upgrade is
+not a close code: where the runtime exposes the HTTP status (`ClientWebSocket.HttpStatusCode`,
+read by reflection; absent on some runtimes, where the 60 s window bounds it), 401 (session
+already ended) and 403 (paused or suspended) are terminal.
+
+**Pause (mobile, headset).** `OnApplicationPause(true)` sends the buffered tail, blocking for at
+most 0.5 s. On resume the connection is checked at once (keepalive and, if it is known to be
+down, reconnect) and a running retry gets a fresh 60 s window. In *Start Recording on Load* mode,
+if the reconnection after a resume fails, or the server says the session has ended (401), one
+new recording is started; it is never started after a 1008/1002 close or the 403 refusal.
 
 ## 9. Quantization reference
 
@@ -731,6 +796,15 @@ events refine it and then the object is strictly silent.) The same gate is used 
 compares a current transform against a last-sent one: the per-tick diff, the reactivation check
 (Section 6.5) and the start-of-recording snapshot (Section 8.5). Uniform-scale detection compares
 the three delta components with a tolerance of 0.0005.
+
+**Small scales.** The delta-scale step (range / 127, about 0.0079) is a large relative error on a
+small scale, and a delta can integrate to a negative one. When any component of the current
+scale has a magnitude below `DeltaChangeGate.SmallScaleThreshold` (0.25, where half a delta step
+is already 1.6%), the scale is never sent as a delta: the gate reports a change when the 16-bit
+absolute scale code differs from the baseline's, and the event is the absolute scale event
+(whole event promoted as in Section 10.2, but not counted as a promotion). At that scale the
+uniform tolerance shrinks to one absolute step. A resting small scale re-quantizes to the code it
+was sent with, so it emits nothing. No format change.
 
 The gate affects *when* the client sends, not how to decode.
 
@@ -800,9 +874,10 @@ effect to that object's descendants.
   both Unity's `activeInHierarchy` and glTF/three.js visibility propagation, so the natural
   implementation is also the correct one.
 
-Where a destroyed subtree's root is itself untracked (only possible below a spawned clone whose
-hierarchy did not match its template, Section 6.2), the client emits one `DeleteObject` for each
-**topmost tracked** object in that subtree.
+Where a destroyed subtree's root is itself untracked (a spawned clone whose hierarchy did not
+match its template, Section 6.2, or an object created in a way the client cannot describe, with
+tracked objects under it), the client emits one `DeleteObject` for each **topmost tracked**
+object in that subtree.
 
 **This requires the decoder to maintain a live hierarchy**, which is derivable from what it
 already has:
@@ -885,7 +960,7 @@ outside it cannot be recorded correctly and are reported in `HardClamps`.
 | Constant | Value | Source |
 |---|---|---|
 | Protocol version | 4 (the backend refuses any other) | `Serializer.ProtocolVersion` |
-| Ring buffer capacity | max(256 KB, 4 x message size) | `MoodyBluesStreamer.MinRingBufferCapacity`, `RingBufferMessages` (private) |
+| Ring buffer capacity | max(1 MB, 4 x message size) | `MoodyBluesStreamer.MinRingBufferCapacity`, `RingBufferMessages` (private) |
 | Ring buffer headroom per write | `Serializer.MaxEventSize` | `MoodyBluesStreamer.WriteToAccumulator` |
 | Max packet (message) size | 8, 32 or 128 KB (config Message Size; default 8 KB) | `MoodyBluesClientConfig.MessageSizeBytes` |
 | Max single event size | 32 bytes (`Log`) | `Serializer.MaxEventSize` |
@@ -896,15 +971,20 @@ outside it cannot be recorded correctly and are reported in `HardClamps`.
 | Keepalive interval | 5 s real time | `MoodyBluesMaintenanceSystem.KeepAliveIntervalSeconds` |
 | Start timeout (handshake + connect) | 60 s | `MoodyBluesSessionManager.StartTimeout` |
 | Handshake retry backoff | 1s / 2s / 4s / 8s, then 8s, until the deadline | `MoodyBluesHttpClient.BackoffMillis` (private) |
-| Connect / reconnect backoff | 1s / 2s / 4s / 8s | `MoodyBluesMaintenanceSystem.ReconnectBackoffMillis` (private) |
+| Reconnect backoff | 1s / 2s / 4s / 8s, then every 8s, for 60 s of real time | `MoodyBluesMaintenanceSystem.BackoffMillis`, `ReconnectWindow` |
+| Overflow flush / pause flush bound | 1 s / 0.5 s | `MoodyBluesStreamer.OverflowFlushTimeout`, `PauseFlushTimeout` |
+| Send stall limit (abort and reconnect) | 15 s | `MoodyBluesMaintenanceSystem.SendStallLimit` (private) |
 | Close handshake timeout (synchronous stop) | 2 s | `MoodyBluesMaintenanceSystem.CloseTimeout` (private) |
 | Stop timeout (`StopRecording`) | 10 s | `MoodyBluesMaintenanceSystem.AsyncStopTimeout` (private) |
 | Connection test timeout | 15 s | `MoodyBluesHttpClient.TestConnectionAsync` |
+| Session manager execution order | -32000 (scene walk, load state and hash in `Awake`) | `MoodyBluesSessionManager` |
+| Tick driver execution order | 1000 (capture tick, automatic start) | `MoodyBluesTickDriver` |
 | First ObjectID | 1 (0 reserved) | `MoodyBluesSessionManager._nextObjectId` (private) |
 | Max ObjectID | 65535, then refused | `MoodyBluesSessionManager.RegisterTransform` |
 | Ring buffer skip marker | byte 0 | `RingBufferAccumulator.SkipMarker` (private) |
 
-Capture rate is sampled in `LateUpdate` on an accumulator, at most once per frame. It runs after
+Capture rate is sampled in the `LateUpdate` of `MoodyBluesTickDriver` (execution order 1000, so
+after the game's other `LateUpdate` calls) on an accumulator, at most once per frame. It runs after
 animation and all `Update` calls, so it observes the transforms the frame actually rendered,
 including physics interpolation. Below the configured rate the effective rate degrades to the
 frame rate.
@@ -920,13 +1000,17 @@ game never exports or uploads a scene: that is done from the Unity Editor with t
 
 ### 13.1 Handshake
 
-Sequence: `MoodyBluesSessionManager.Awake` walks the scene and assigns ObjectIDs (no network
-access). `Start` records every tracked object's load-time state and computes the scene hash
-(Section 13.2) in the same frame. It does not export the scene. Each `StartRecording` then
+Sequence: `MoodyBluesSessionManager.Awake` walks the scene, assigns ObjectIDs, records every
+tracked object's load-time state and computes the scene hash (Section 13.2), all in the same
+instant and without network access. It does not export the scene. Each `StartRecording` then
 sends the request below.
 
-The component runs at `[DefaultExecutionOrder(1000)]`, which pins both moments: the walk sees the
-scene after every other `Awake`, and `Start` samples transforms after every other `Start`.
+The component runs at `[DefaultExecutionOrder(-32000)]`, so its `Awake` runs before every other
+script's `Awake`: the walk, the load state and the hash all see the scene as saved, and a script
+that randomises positions or spawns and destroys in `Awake` or `Start` cannot change the hash.
+(A script ordered even earlier still can.) The automatic start and any `StartRecording` call made
+before it run in the `Start` of `MoodyBluesTickDriver`, a component the manager adds to its own
+GameObject, ordered at 1000 so it runs after every other script's `Start`.
 
 ```
 POST {BackendBaseUrl}/handshake
@@ -943,23 +1027,23 @@ X-MoodyBlues-Ingest-Key: mbr_...
 ```
 200 OK
 {
-  "webSocketUrl": "wss://host:port/stream",  // must match the connection string's host and port
+  "webSocketUrl": "wss://host:port/stream",  // must match the record key's host and port
   "streamToken":  "string",                  // sent as a header on the upgrade (Section 2)
   "sceneMissing": false                      // true: the server has no copy of this scene version
 }
 ```
 
-`sceneMissing: true` does not stop the recording. The client logs one warning per session (upload
+`sceneMissing: true` does not stop the recording. The client logs one warning per recording (upload
 the scene from the Editor with *MoodyBlues > Upload Pending Exports*, or build with the upload key
 configured), keeps recording, and the session replays once the version arrives.
 
 Refusals, none of which the client retries: `401` (key unknown or rotated), `403` (recording is
-paused for the project, or the key is not a record key), `429` (the project's concurrent-session
-or per-day session quota is reached), `507` (the project's storage is full). Each is logged with
+paused for the project, or the key is not a record key), `429` (the project's concurrent-recording
+or per-day recording quota is reached), `507` (the project's storage is full). Each is logged with
 what to do about it.
 
-**Connection.** The base URL and the record key come from one **record connection string**, set
-once for the whole Unity project in *MoodyBlues > Settings* (Project Settings > MoodyBlues),
+**Connection.** The base URL and the key itself come from one string, the **record key** as the dashboard
+shows it, set once for the whole Unity project in *MoodyBlues > Settings* (Project Settings > MoodyBlues),
 stored in `Assets/Resources/MoodyBluesProjectSettings.asset` (field `recordConnectionString`) and
 loaded from Resources at runtime, so builds carry it. It is copied from the project's page in the
 dashboard and has the form
@@ -970,12 +1054,12 @@ https://mbr_<key>@host[:port][/path]
 
 The client splits it: `https://host[:port][/path]` is the base URL, and the user part
 (`mbr_...`) is the record key. The URL with the key in it is never requested. Without a valid
-connection string the recorder stays inert (no scene walk, no backend calls) and logs one
-warning. A connection string with the other kind of key (`mbu_`) is rejected with a message
+record key the recorder stays inert (no scene walk, no backend calls) and logs one
+warning. The upload key (`mbu_`) pasted in its place is rejected with a message
 saying so. *Test Connection* checks it (Section 13.6).
 
-**Transport safety.** `http://` connection strings are refused unless the host is `localhost`,
-`127.0.0.1` or `::1`. The key and the stream token are only ever sent to the connection string's
+**Transport safety.** An `http://` key is refused unless the host is `localhost`,
+`127.0.0.1` or `::1`. The key and the stream token are only ever sent to the key's
 own scheme, host and port: a `webSocketUrl` or `sceneUploadUrl` returned by the server is checked
 first (host and port equal to the base URL's; `wss` for an `https` base, `ws` only for the allowed
 local `http` case; no credentials in the URL) and refused, with a log, if it does not match.
@@ -984,7 +1068,7 @@ local `http` case; no credentials in the URL) and refused, with a log, if it doe
 `X-MoodyBlues-Ingest-Key` header; the header name is shared, the endpoint decides which kind it
 accepts, and a valid key of the wrong kind gets 403 naming the kind it needs. The backend stores
 SHA-256 of each (indexed, unique) for the lookup and an encrypted copy so the dashboard can show
-the connection strings.
+the keys.
 
 | Key | Prefix | Lives in | Allows |
 |---|---|---|---|
@@ -1019,9 +1103,9 @@ sceneHash = SHA-256( "format:" + ExportFormatVersion + "\n" +
                      "structure:" + structuralHash )     lowercase hex
 ```
 
-**Export format version** (`SceneHasher.ExportFormatVersion`, now 2). A constant describing what the
+**Export format version** (`SceneHasher.ExportFormatVersion`, now 3). A constant describing what the
 export contains. It is bumped whenever the export gains or changes data (v2: lightmaps, per-node
-lighting extras and the `MOODYBLUES_scene` extension, Section 13.3), so a client that exports more
+lighting extras and the `MOODYBLUES_scene` extension, Section 13.3; v3: per-renderer shadow flags and the subtractive shadow colour and distance), so a client that exports more
 produces new scene versions instead of matching the older, poorer `.glb` the backend already holds
 for an unchanged scene.
 
@@ -1039,19 +1123,22 @@ the initial walk, so both sides agree on ordering without communicating it:
 1. UTF-8 of the active scene's name, then one `0x00`.
 2. For every ObjectID in walk order:
    a. UTF-8 of the object's **hierarchy path** -- `"Root[0]/Child[2]/Leaf[0]"`, each step's name
-      followed by its sibling index -- then one `0x00`.
+      followed by its sibling index, counted among the *walked* siblings only (skipped objects
+      such as `EditorOnly` ones take no index, so Editor and Player agree) -- then one `0x00`.
    b. ObjectID, 2 bytes.
    c. `localPosition` 3x float32, `localRotation` 4x float32, `localScale` 3x float32.
 3. SHA-256 of the buffer, lowercase hex.
 
 The hierarchy path rather than the bare name matters: two identically named siblings that swap
-order keep the same (name, id) pairs, so a name-only hash would call the scene unchanged. Objects
-that cannot be resolved leave their 40-byte transform slot zeroed rather than shifting every later
-field. At runtime it is sampled in `Start`, after every other `Awake` and `Start`; the editor
-export samples the scene as saved, with the template library built. **A script that creates,
-destroys or moves objects in `Awake` or `Start` therefore makes the running scene hash differ
-from the editor export**, and the handshake then reports `sceneMissing`. Keep such changes out of
-load-time scene setup.
+order keep the same (name, id) pairs, so a name-only hash would call the scene unchanged. Active state
+is not part of the hash. At runtime it is sampled in the session manager's `Awake`, before any
+other script's (Section 13.1), over the walk that includes the virtual template library
+(Section 6.6); the editor export samples the scene as saved, with the template library built for
+real, and gets the same walk. A script that creates, destroys or moves objects in `Awake` or
+`Start` therefore does not change the hash; those changes reach the receiver through the
+start-of-recording snapshot (Section 8.5). Only a script ordered before the session manager can
+make the running scene hash differ from the editor export, and the handshake then reports
+`sceneMissing`.
 
 The Editor export computes the hash from the saved scene the same way (the content hash from
 `SceneContentHashEditor`, the structural hash from the same walk), so an uploaded export is the one
@@ -1064,13 +1151,15 @@ a build's handshake asks for.
 ways:
 
 - **Export Scene on Build** (default on, per scene config). Before a Player build, the Editor opens
-  each recorded scene in the build, builds the prefab template library exactly as
-  `MoodyBluesRuntimeManager.Awake` does, assigns IDs with the same walk, exports, deletes the
+  each recorded scene in the build (after the prefab library of each has been brought up to date
+  from the scene's references), builds the prefab templates for real
+  (`MoodyBluesRuntimeManager.BuildTemplateLibrary`; the running game walks the prefab assets
+  instead and reserves the same IDs), assigns IDs with the same walk, exports, deletes the
   templates and restores the scenes that were open. The export is saved under
   `Library/MoodyBlues/Exports/` and uploaded, with the upload key, if the backend lacks that
   version. A failure only warns, and the build always continues. If the upload key is not set the
   exports are saved and a warning says how to set it; *MoodyBlues > Upload Pending Exports* sends
-  them once it is. A build made with an empty record connection string also warns.
+  them once it is. A build made without a record key also warns.
 - **By hand**, *MoodyBlues > Export This Scene / Export All Scenes*, same steps as the build.
 
 If the backend lacks the version, **recording carries on**: the backend keeps those sessions
@@ -1105,6 +1194,10 @@ Export rules:
     lightmap image is stored top row first like every glTF image and is not flipped;
   - `lightBake` (`"realtime"`, `"mixed"` or `"baked"`, only on nodes with a Light) -- from
     `Light.bakingOutput.lightmapBakeType` (`"realtime"` when unknown).
+  - `shadowCasting` (`"off"`, `"shadowsOnly"` or `"twoSided"`, only on nodes with a Renderer whose
+    `shadowCastingMode` is not On) and `receiveShadows` (`false`, only when the renderer does not receive
+    shadows). Absent means Unity's defaults (casts, receives). `shadowsOnly` is a renderer Unity does not draw;
+    a viewer that cannot cast without drawing treats it as `twoSided`.
 - **Root extension `MOODYBLUES_scene`** (listed in `extensionsUsed`, never in `extensionsRequired`, so
   other glTF viewers ignore it). It describes the scene's lighting for a viewer that wants to look
   like the game. All colours are **linear** RGB `[r, g, b]`.
@@ -1117,7 +1210,8 @@ Export rules:
                   "sunSize": f, "sunSizeConvergence": f, "atmosphereThickness": f }
               | { "type": "color", "color": [r,g,b] } | { "type": "other" },
     "sun":      <ObjectID of RenderSettings.sun> | null,
-    "lighting": { "mixedMode": "subtractive"|"shadowmask"|"indirect" | null },
+    "lighting": { "mixedMode": "subtractive"|"shadowmask"|"indirect" | null,
+                  "subtractiveShadowColor": [r,g,b], "shadowDistance": f },   (last two: subtractive only)
     "post":     { "tonemapping": "none"|"neutral"|"aces", "postExposure": f,
                   "bloom": { "intensity": f, "threshold": f, "tint": [r,g,b] } | null },   (URP only)
     "lightmaps": [ { "texture": <glTF texture index>, "encoding": "rgbm", "range": 8 } ] }
@@ -1141,6 +1235,10 @@ Export rules:
   - `lighting.mixedMode`: the mixed lighting mode the scene was baked with, read from the first baked
     Mixed light in the scene (`Light.bakingOutput.mixedLightingMode`). With no such light: null if the
     scene has no lightmaps, else the Editor's `LightingSettings` mode.
+  - `lighting.subtractiveShadowColor` / `lighting.shadowDistance`: only when `mixedMode` is `subtractive`.
+    `RenderSettings.subtractiveShadowColor` (linear) and the active URP asset's shadow distance in metres
+    (omitted when the pipeline is not URP). They are what URP's `SubtractDirectMainLightFromLightmap` and its
+    shadow fade need; a file without them has no subtractive shadows in a viewer.
   - `post`: present only in a URP project whose active pipeline is URP. Built from the default
     volume profiles and the scene's enabled, global Volumes (higher priority wins; local volumes
     are ignored): `Tonemapping.mode`, `ColorAdjustments.postExposure` (EV) and `Bloom` (null when

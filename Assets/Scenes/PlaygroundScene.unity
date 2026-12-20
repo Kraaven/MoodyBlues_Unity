@@ -108613,7 +108613,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 6e56976c3530f1448a2ced7f857d6deb, type: 3}
   m_Name: 
   m_EditorClassIdentifier: MoodyBlues::MoodyBlues.MoodyBluesRuntimeManager
-  prefabs: []
+  library: {fileID: 11400000, guid: 47c77799e5264ee5ac4de2d5985085ea, type: 2}
 --- !u!1 &1730788242
 GameObject:
   m_ObjectHideFlags: 0

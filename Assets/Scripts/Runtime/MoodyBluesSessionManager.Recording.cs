@@ -65,8 +65,9 @@ namespace MoodyBlues
         private Action<bool> _onStarted;
         private readonly List<(LogLevel Level, LogColor Color, string Message)> _logsWhileStarting = new();
 
-        // ---- Captured once at Start --------------------------------------------------------------
-        private bool _initialized;
+        // ---- Captured once, in Awake (see TryInitializeScene) ----------------------------------------
+        // Set when the tick driver's Start has run: every other script's Start is done by then.
+        private bool _startReached;
         private readonly List<Action> _callsBeforeStart = new();
         private string _sceneId;
         private string _sceneHash;
@@ -111,9 +112,10 @@ namespace MoodyBlues
                 return;
             }
 
-            if (!_initialized)
+            if (!_startReached)
             {
-                // Called before this component's Start (it runs late, see DefaultExecutionOrder).
+                // Called before the tick driver's Start, which runs after every other script's
+                // Start (see MoodyBluesTickDriver): recording waits until the scene has settled.
                 _callsBeforeStart.Add(() => StartRecording(onStarted));
                 return;
             }
@@ -199,38 +201,23 @@ namespace MoodyBlues
         // ---- Lifecycle --------------------------------------------------------------------------
 
         /// <summary>
-        /// Runs once from Start. Captures everything that describes the scene "as loaded": each
-        /// object's load-time state and the scene hash, taken in the same frame so they agree;
-        /// Start's late execution order is what pins that frame down (see the class remarks in
-        /// MoodyBluesSessionManager.cs).
+        /// Runs once, from the tick driver's Start: after every other script's Start. Runs the
+        /// StartRecording calls queued until now and, in Start Recording on Load mode, starts.
+        /// Everything that describes the scene "as loaded" (load-time state, scene hash) was
+        /// captured earlier, in Awake (TryInitializeScene).
         ///
         /// The scene hash is the build-time content hash (SceneContentHash) combined with the
-        /// structural hash of the scene as it is now. Nothing is exported or uploaded here: the
+        /// structural hash of the scene as saved. Nothing is exported or uploaded here: the
         /// scene reaches the backend from the Editor (see MoodyBluesSceneExport).
         /// </summary>
-        private void InitializeRecorder()
+        internal void OnDriverStart()
         {
-            _sceneId = SceneIdentity.GetCurrentSceneId();
-            if (string.IsNullOrEmpty(_sceneId))
-            {
-                // Already logged by SceneIdentity. Without a scene ID the backend cannot file
-                // anything, so behave as if recording were switched off.
-                _inert = true;
-                RunCallsBeforeStart();
-                return;
-            }
-
-            CaptureLoadStates();
-
-            Scene scene = SceneManager.GetActiveScene();
-            string structuralHash = SceneHasher.ComputeSceneHash(this);
-            string contentHash = SceneContentHash.For(scene);
-            _sceneHash = SceneHasher.Combine(contentHash, structuralHash);
-            _initialized = true;
+            if (_startReached) return;
+            _startReached = true;
 
             RunCallsBeforeStart();
 
-            if (config.RecordingMode == RecordingMode.StartOnLoad && _phase == RecordingPhase.Idle)
+            if (!_inert && config.RecordingMode == RecordingMode.StartOnLoad && _phase == RecordingPhase.Idle)
             {
                 StartRecording();
             }
@@ -409,16 +396,69 @@ namespace MoodyBlues
                     break;
 
                 case RecordingPhase.Streaming:
+                    if (_restartArmed)
+                    {
+                        // Armed by a resume. Disarmed again once the connection was seen to drop and
+                        // come back: then nothing was lost and there is nothing to restart.
+                        if (DataStreamer.State == RecordingState.Reconnecting) _restartSawReconnect = true;
+                        else if (DataStreamer.State == RecordingState.Recording && _restartSawReconnect) _restartArmed = false;
+                    }
+
                     if (DataStreamer.State == RecordingState.Failed)
                     {
-                        // The maintenance system has already logged why it gave up.
-                        Debug.LogError("MoodyBluesSessionManager: the connection was lost and could not be re-established. This recording has ended.");
+                        // The streamer or the maintenance system has already logged why. A server
+                        // close that ended the recording (limit, storage, pause) says so itself.
+                        bool endedByServer = DataStreamer.IsTerminal;
+                        if (!endedByServer)
+                        {
+                            Debug.LogError("MoodyBluesSessionManager: the connection was lost and could not be re-established. This recording has ended.");
+                        }
+
+                        // After a resume, failing to get the old session back usually means the server
+                        // sealed it while the app slept: start a fresh one, once. Never after the
+                        // server ended the recording on purpose.
+                        bool restart = _restartArmed && (!endedByServer || DataStreamer.SessionSealed);
+
                         MoodyBluesMaintenanceSystem maintenance = _maintenance;
                         DetachRecording();
                         maintenance.Abort();
+
+                        if (restart)
+                        {
+                            Debug.LogWarning("MoodyBluesSessionManager: the previous session could not be resumed after the app returned; starting a new recording.");
+                            StartRecording();
+                        }
                     }
                     break;
             }
+        }
+
+        // ---- Pause (mobile, headset) ------------------------------------------------------------
+
+        // Set on resume when the project records from load: if the old session cannot be got back,
+        // one new recording is started. Consumed by that attempt, so it can never loop.
+        private bool _restartArmed;
+        private bool _restartSawReconnect;
+
+        /// <summary>
+        /// Backgrounding: send the buffered tail now, within a short bound, because the OS may
+        /// suspend the process before an asynchronous send completes. Resuming: check the connection
+        /// at once (a socket that died while suspended still reads as open until something is sent
+        /// on it) and let a retry in progress start its window from now.
+        /// </summary>
+        private void OnApplicationPause(bool paused)
+        {
+            if (_inert || _phase != RecordingPhase.Streaming || !_startConfirmed || _maintenance == null) return;
+
+            if (paused)
+            {
+                _maintenance.OnPaused();
+                return;
+            }
+
+            _restartArmed = config.RecordingMode == RecordingMode.StartOnLoad;
+            _restartSawReconnect = false;
+            _maintenance.OnResumed(Time.timeAsDouble);
         }
 
         /// <summary>Gives up on a recording that has not finished starting.</summary>
@@ -471,6 +511,7 @@ namespace MoodyBlues
             _recordingGeneration++;
             _phase = RecordingPhase.Idle;
             _startConfirmed = false;
+            _restartArmed = false;
             DataStreamer = null;
             _maintenance = null;
             _logsWhileStarting.Clear();
@@ -483,6 +524,9 @@ namespace MoodyBlues
             _hardClampCount = 0;
             _warnedPromotion = false;
             _warnedHardClamp = false;
+            _sessionReparented.Clear();
+            _sessionDeleted.Clear();
+            _sessionVisibility.Clear();
         }
 
         // ---- Start-of-recording snapshot ------------------------------------------------------
@@ -492,97 +536,43 @@ namespace MoodyBlues
         /// Start) to the scene as it is now. Every event shares one TimeStamp, which becomes the
         /// session's time 0. In order:
         ///
-        /// 1. DeleteObject for load-time objects that no longer exist (topmost only; the receiver
-        ///    cascades to descendants).
-        /// 2. InstantiateObject for every live spawn, ascending ObjectID. A spawn whose parent is
-        ///    a later spawn is created at the root in world space and reparented in step 3.
-        /// 3. ReparentObject for those spawns, and for load-time objects whose parent changed.
+        /// 1. InstantiateObject for every live spawn, ascending ObjectID. A spawn whose parent is
+        ///    a later spawn is created at the root in world space and reparented in step 2.
+        /// 2. ReparentObject for those spawns, and for every surviving object whose parent changed.
+        /// 3. DeleteObject for load-time objects that no longer exist (topmost only; the receiver
+        ///    cascades to descendants) and for spawn children destroyed while idle. Virtual
+        ///    template IDs are not load-time objects: never deleted.
         /// 4. TrueTransform for load-time objects that moved.
         /// 5. Show/Hide for load-time objects whose active state changed; Hide for inactive spawns.
+        ///
+        /// Reparents come before deletes because the receiver's DeleteObject cascades through its
+        /// own idea of the hierarchy (SessionReconstructor.OnDelete: every live object whose parent
+        /// chain reaches the deleted one). A survivor that user code detached from a folder before
+        /// the folder was destroyed (DetachChildren(); Destroy(folder)) still hangs under that
+        /// folder there until its reparent arrives, and would die with it. Spawns come first because
+        /// a reparent may target one. Dead objects need no reparent: the receiver never changes the
+        /// parent of a dead object, so deleting the topmost dead load-time ancestor reaches them
+        /// all, whatever was detached before.
         ///
         /// Afterwards every object's baseline is what the receiver now holds: the encoded values
         /// for objects that were sent, the load-time pose for objects that were not.
         /// </summary>
-        private void WriteStartSnapshot(MoodyBluesStreamer streamer)
+        internal void WriteStartSnapshot(MoodyBluesStreamer streamer)
         {
             streamer.EnqueueTimeStamp(Time.timeAsDouble);
 
             var baselines = new Dictionary<ushort, TrackedState>(_transformById.Count);
 
-            // 1. Deletes.
-            foreach (ushort id in _loadOrder)
-            {
-                if (IsAlive(id)) continue;
-
-                ushort ancestor = _loadStates[id].TrackedAncestorId;
-                if (ancestor != 0 && _loadStates.ContainsKey(ancestor) && !IsAlive(ancestor)) continue;
-
-                streamer.EnqueueDeleteObject(id, stampTime: false);
-            }
-
-            // 2. Spawns. A spawned subtree is one InstantiateObject for its root; the receiver creates
+            // 1. Spawns. A spawned subtree is one InstantiateObject for its root; the receiver creates
             // the children from the template (ObjectIDs root + 1 ...), so they are skipped here and
             // described right after their root.
-            MoodyBluesRuntimeManager runtime = MoodyBluesRuntimeManager.Instance;
-            var spawnIds = new List<ushort>();
-            foreach (KeyValuePair<ushort, Transform> entry in _transformById)
-            {
-                if (entry.Value == null || _loadStates.ContainsKey(entry.Key)) continue;
-                if (runtime != null && runtime.IsSpawnPart(entry.Key)) continue;
-                spawnIds.Add(entry.Key);
-            }
-            spawnIds.Sort();
-
-            var emittedSpawns = new HashSet<ushort>();
             var emittedRoots = new List<ushort>();
             var deferredReparents = new List<(ushort Id, ushort ParentId)>();
             var deadParts = new List<ushort>();
-            bool warnedUnknownSpawn = false;
+            WriteSpawns(streamer, baselines, emittedRoots, deferredReparents, deadParts, describePose: true);
 
-            foreach (ushort id in spawnIds)
-            {
-                Transform t = _transformById[id];
-
-                if (runtime == null || !runtime.TryGetSpawnTemplateId(id, out ushort templateId))
-                {
-                    if (!warnedUnknownSpawn)
-                    {
-                        warnedUnknownSpawn = true;
-                        Debug.LogWarning(
-                            $"MoodyBluesSessionManager: ObjectID {id} ('{t.name}') was registered at runtime without " +
-                            "MoodyBluesRuntimeManager.InstantiateObject, so the snapshot cannot say what to spawn. " +
-                            "It will be missing from this replay. Reported once per recording.");
-                    }
-                    continue;
-                }
-
-                ushort parentId = 0;
-                bool deferParent = false;
-                if (t.parent != null && _idByTransform.TryGetValue(t.parent, out ushort trackedParent))
-                {
-                    if (_loadStates.ContainsKey(trackedParent) || emittedSpawns.Contains(trackedParent)) parentId = trackedParent;
-                    else deferParent = true;
-                }
-
-                if (parentId == 0)
-                {
-                    // At the root on the receiver, so the pose has to be in world space.
-                    streamer.EnqueueInstantiateObject(id, templateId, 0, t.position, t.rotation, t.lossyScale, stampTime: false);
-                }
-                else
-                {
-                    streamer.EnqueueInstantiateObject(id, templateId, parentId, t.localPosition, t.localRotation, t.localScale, stampTime: false);
-                }
-
-                emittedSpawns.Add(id);
-                emittedRoots.Add(id);
-                baselines[id] = TrackedState.FromTransform(t);
-                if (deferParent) deferredReparents.Add((id, _idByTransform[t.parent]));
-
-                DescribeSpawnPartsForSnapshot(streamer, runtime, id, emittedSpawns, deferredReparents, deadParts);
-            }
-
-            // 3. Reparents.
+            // 2. Reparents: the spawns waiting for a later spawn, then every surviving load-time object
+            // whose parent changed. Before any delete (see the summary).
             foreach ((ushort id, ushort parentId) in deferredReparents)
             {
                 Transform t = _transformById[id];
@@ -590,14 +580,7 @@ namespace MoodyBlues
                     id, parentId, t.localPosition, t.localRotation, t.localScale, stampTime: false);
                 AccumulateEncodeDiagnostics(encoded, id);
                 baselines[id] = TrackedState.From(encoded);
-            }
-
-            // Spawn children destroyed while idle. After the reparents, so a child that was moved out
-            // from under a destroyed sibling is not taken down with it. Deleting an already-deleted
-            // child is a no-op on the receiver.
-            foreach (ushort id in deadParts)
-            {
-                streamer.EnqueueDeleteObject(id, stampTime: false);
+                _sessionReparented.Add(id);
             }
 
             foreach (ushort id in _loadOrder)
@@ -605,7 +588,10 @@ namespace MoodyBlues
                 if (!TryGetTransform(id, out Transform t)) continue;
 
                 LoadState load = _loadStates[id];
-                if (t.parent == load.Parent) continue;
+                // Reference comparison on purpose: Unity's == treats a destroyed object as null, so a
+                // survivor detached to the root from a folder that has since been destroyed would
+                // look like it never moved.
+                if (ReferenceEquals(t.parent, load.Parent)) continue;
 
                 ushort parentId = 0;
                 if (t.parent != null) _idByTransform.TryGetValue(t.parent, out parentId);
@@ -614,6 +600,27 @@ namespace MoodyBlues
                     id, parentId, t.localPosition, t.localRotation, t.localScale, stampTime: false);
                 AccumulateEncodeDiagnostics(encoded, id);
                 baselines[id] = TrackedState.From(encoded);
+                _sessionReparented.Add(id);
+            }
+
+            // 3. Deletes. A dead object whose load-time ancestor is also dead is covered by that
+            // ancestor's delete: the receiver still has it under that ancestor, because nothing ever
+            // reparents a dead object.
+            foreach (ushort id in _loadOrder)
+            {
+                if (IsAlive(id)) continue;
+
+                ushort ancestor = _loadStates[id].TrackedAncestorId;
+                if (ancestor != 0 && _loadStates.ContainsKey(ancestor) && !IsAlive(ancestor)) continue;
+
+                EmitDelete(streamer, id, stampTime: false);
+            }
+
+            // Spawn children destroyed while idle. Deleting an already-deleted child is a no-op on the
+            // receiver.
+            foreach (ushort id in deadParts)
+            {
+                EmitDelete(streamer, id, stampTime: false);
             }
 
             // 4. Moves.
@@ -656,11 +663,14 @@ namespace MoodyBlues
 
                 if (active) streamer.EnqueueShowObject(id, stampTime: false);
                 else streamer.EnqueueHideObject(id, stampTime: false);
+                _sessionVisibility.Add(id);
             }
 
             foreach (ushort id in emittedRoots)
             {
-                if (!_transformById[id].gameObject.activeSelf) streamer.EnqueueHideObject(id, stampTime: false);
+                if (_transformById[id].gameObject.activeSelf) continue;
+                streamer.EnqueueHideObject(id, stampTime: false);
+                _sessionVisibility.Add(id);
             }
 
             // Baselines.
@@ -668,13 +678,180 @@ namespace MoodyBlues
             {
                 if (_indexById.TryGetValue(entry.Key, out int index)) _states[index] = entry.Value;
             }
-
-#if UNITY_EDITOR
-            // Parents recorded during an earlier recording are stale now; sanctioned reparents made
-            // while idle would otherwise be reported as bypassed.
-            _lastKnownParent.Clear();
-#endif
         }
+
+        /// <summary>
+        /// Instantiates every live spawn, ascending ObjectID (see the snapshot's step 1). With
+        /// <paramref name="describePose"/> the spawn children's poses and visibility are described
+        /// too; the reconnect re-send leaves that to the transform resync and its own visibility pass.
+        /// </summary>
+        private void WriteSpawns(
+            MoodyBluesStreamer streamer,
+            Dictionary<ushort, TrackedState> baselines,
+            List<ushort> emittedRoots,
+            List<(ushort Id, ushort ParentId)> deferredReparents,
+            List<ushort> deadParts,
+            bool describePose)
+        {
+            var spawnIds = new List<ushort>();
+            foreach (KeyValuePair<ushort, Transform> entry in _transformById)
+            {
+                if (entry.Value == null || _loadStates.ContainsKey(entry.Key)) continue;
+                if (IsSpawnPart(entry.Key)) continue;
+                spawnIds.Add(entry.Key);
+            }
+            spawnIds.Sort();
+
+            var emittedSpawns = new HashSet<ushort>();
+            bool warnedUnknownSpawn = false;
+
+            foreach (ushort id in spawnIds)
+            {
+                Transform t = _transformById[id];
+
+                if (!TryGetSpawnTemplateId(id, out ushort templateId))
+                {
+                    if (!warnedUnknownSpawn)
+                    {
+                        warnedUnknownSpawn = true;
+                        Debug.LogWarning(
+                            $"MoodyBluesSessionManager: ObjectID {id} ('{t.name}') was registered at runtime without " +
+                            "the recorder knowing (it is not a library prefab clone), so the snapshot cannot say what to spawn. " +
+                            "It will be missing from this replay. Reported once per recording.");
+                    }
+                    continue;
+                }
+
+                ushort parentId = 0;
+                bool deferParent = false;
+                if (t.parent != null && _idByTransform.TryGetValue(t.parent, out ushort trackedParent))
+                {
+                    if (_loadStates.ContainsKey(trackedParent) || emittedSpawns.Contains(trackedParent)) parentId = trackedParent;
+                    else deferParent = true;
+                }
+
+                TransformEncodeResult encoded;
+                bool localPoseSent = true;
+                if (parentId == 0)
+                {
+                    // At the root on the receiver, so the pose has to be in world space.
+                    encoded = streamer.EnqueueInstantiateObject(id, templateId, 0, t.position, t.rotation, t.lossyScale, stampTime: false);
+                    localPoseSent = t.parent == null;
+                }
+                else
+                {
+                    encoded = streamer.EnqueueInstantiateObject(id, templateId, parentId, t.localPosition, t.localRotation, t.localScale, stampTime: false);
+                }
+
+                AccumulateEncodeDiagnostics(encoded, id);
+
+                emittedSpawns.Add(id);
+                emittedRoots.Add(id);
+
+                // What the receiver decoded, not the true float. The exception is a spawn under an
+                // untracked parent: it was sent in world space while the baseline is local space, a
+                // mismatch that predates this and is left as the true local pose.
+                baselines[id] = localPoseSent ? TrackedState.From(encoded) : TrackedState.FromTransform(t);
+                if (deferParent) deferredReparents.Add((id, _idByTransform[t.parent]));
+
+                DescribeSpawnPartsForSnapshot(streamer, id, emittedSpawns, deferredReparents, deadParts, describePose);
+            }
+        }
+
+        // ---- Session state events, kept for a reconnect ----------------------------------------
+        //
+        // A completed send is not a delivered one, so after a reconnect the lifecycle events that
+        // changed state are sent again from the current scene. Only events the receiver applies as
+        // idempotent state are repeated (SessionReconstructor): OnReparent sets parent and pose,
+        // OnDelete ignores an already-dead object, OnShow/OnHide set visibility, and OnInstantiate
+        // ignores a repeat of a known id and template whole (a spawn the server never got is created),
+        // so spawns are repeated too, with their pose left to the reparent that follows.
+
+        private readonly HashSet<ushort> _sessionReparented = new();
+        private readonly HashSet<ushort> _sessionDeleted = new();
+        private readonly HashSet<ushort> _sessionVisibility = new();
+
+        /// <summary>Notes that a Show/Hide was emitted for the object this session. Only while recording.</summary>
+        internal void NoteVisibility(ushort id)
+        {
+            if (DataStreamer != null) _sessionVisibility.Add(id);
+        }
+
+        /// <summary>Emits a DeleteObject to the running recording (if any) and remembers it for a reconnect.</summary>
+        internal void EmitDelete(ushort id, bool stampTime = true)
+        {
+            if (DataStreamer != null) EmitDelete(DataStreamer, id, stampTime);
+        }
+
+        private void EmitDelete(MoodyBluesStreamer streamer, ushort id, bool stampTime)
+        {
+            streamer.EnqueueDeleteObject(id, stampTime);
+            _sessionDeleted.Add(id);
+        }
+
+        /// <summary>
+        /// After a reconnect: the session's start snapshot again, restated from the scene as it is
+        /// now, in the snapshot's order (spawns, reparents, deletes, visibility). The receiver
+        /// treats every one of these as a repeat or a restatement: a repeated InstantiateObject of a
+        /// known ID and template is ignored whole, Reparent/Show/Hide set state, Delete of a dead
+        /// object is a no-op. Unlike the snapshot it also repeats what happened since: each live
+        /// spawn's parent (the ignored spawn applies none), explicit visibility for every spawn and
+        /// every object whose visibility changed this session, and the deletes announced this
+        /// session (spawns that died during the outage included). The transform resync follows in the
+        /// same tick. Nothing here touches the session's time base.
+        /// </summary>
+        private void ResendSessionState(MoodyBluesStreamer streamer)
+        {
+            streamer.EnqueueTimeStamp(Time.timeAsDouble);
+
+            // Spawns. A spawn the receiver never got is created now (at its current pose);
+            // one it has is ignored.
+            var emittedRoots = new List<ushort>();
+            var deferredReparents = new List<(ushort Id, ushort ParentId)>();
+            WriteSpawns(streamer, new Dictionary<ushort, TrackedState>(), emittedRoots, deferredReparents, new List<ushort>(), describePose: false);
+
+            // Reparents: every live spawn root and part (a repeated spawn applies neither parent nor
+            // pose), then everything reparented this session.
+            var reparent = new HashSet<ushort>(_sessionReparented);
+            foreach (ushort id in emittedRoots) reparent.Add(id);
+            foreach ((ushort id, ushort _) in deferredReparents) reparent.Add(id);
+            var spawnNodes = new List<ushort>(emittedRoots);
+            foreach (ushort root in emittedRoots)
+            {
+                if (!TryGetSpawnSubtree(root, out SceneWalk.Node[] nodes)) continue;
+                for (int i = 1; i < nodes.Length; i++) spawnNodes.Add((ushort)(root + i));
+            }
+
+            foreach (ushort id in reparent)
+            {
+                if (!TryGetTransform(id, out Transform t)) continue;
+
+                ushort parentId = 0;
+                if (t.parent != null) _idByTransform.TryGetValue(t.parent, out parentId);
+
+                TransformEncodeResult encoded = streamer.EnqueueReparentObject(
+                    id, parentId, t.localPosition, t.localRotation, t.localScale, stampTime: false);
+                AccumulateEncodeDiagnostics(encoded, id);
+                SetBaseline(id, TrackedState.From(encoded));
+            }
+
+            foreach (ushort id in _sessionDeleted)
+            {
+                streamer.EnqueueDeleteObject(id, stampTime: false);
+            }
+
+            var visibility = new HashSet<ushort>(_sessionVisibility);
+            foreach (ushort id in spawnNodes) visibility.Add(id);
+            foreach (ushort id in visibility)
+            {
+                if (!TryGetTransform(id, out Transform t)) continue;
+
+                if (t.gameObject.activeSelf) streamer.EnqueueShowObject(id, stampTime: false);
+                else streamer.EnqueueHideObject(id, stampTime: false);
+            }
+        }
+
+        internal void ResendSessionStateForTests(MoodyBluesStreamer streamer) => ResendSessionState(streamer);
 
         private bool IsAlive(ushort id) => _transformById.TryGetValue(id, out Transform t) && t != null;
 
@@ -686,15 +863,15 @@ namespace MoodyBlues
         /// </summary>
         private void DescribeSpawnPartsForSnapshot(
             MoodyBluesStreamer streamer,
-            MoodyBluesRuntimeManager runtime,
             ushort rootId,
             HashSet<ushort> emittedSpawns,
             List<(ushort Id, ushort ParentId)> deferredReparents,
-            List<ushort> deadParts)
+            List<ushort> deadParts,
+            bool describePose)
         {
-            if (!runtime.TryGetSpawnSubtree(rootId, out MoodyBluesRuntimeManager.TemplateNode[] nodes)) return;
+            if (!TryGetSpawnSubtree(rootId, out SceneWalk.Node[] nodes)) return;
 
-            runtime.DescribeSpawnParts(streamer, rootId);
+            if (describePose) DescribeSpawnParts(streamer, rootId);
 
             for (int i = 1; i < nodes.Length; i++)
             {
@@ -707,7 +884,7 @@ namespace MoodyBlues
 
                 emittedSpawns.Add(id);
 
-                var templateParentId = (ushort)(rootId + nodes[i].ParentIndex);
+                var templateParentId = (ushort)(rootId + nodes[i].Parent);
                 ushort parentId = 0;
                 if (t.parent != null) _idByTransform.TryGetValue(t.parent, out parentId);
                 if (parentId != templateParentId) deferredReparents.Add((id, parentId));

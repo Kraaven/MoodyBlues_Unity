@@ -185,7 +185,11 @@ namespace MoodyBlues
                 }
             }
 
-            if (promotedMask != 0)
+            // A small scale is sent absolute (see DeltaChangeGate.SmallScaleThreshold). Not counted
+            // as a promotion: the delta range is not too tight, the delta step is just too coarse here.
+            bool smallScaleAbsolute = scaleChanged && DeltaChangeGate.IsSmallScale(data.currentScale);
+
+            if (promotedMask != 0 || smallScaleAbsolute)
             {
                 // Promote the whole event rather than splitting into a narrower Delta* plus a
                 // separate True*: one 19-byte TrueTransform beats a 10-byte delta plus a 7-byte
@@ -261,7 +265,9 @@ namespace MoodyBlues
             Vector3 p = data.currentPosition;
             Quaternion r = data.currentRotation;
             Vector3 s = data.currentScale;
-            bool uniformScale = IsUniform(s);
+            // At a small scale the 0.0005 tolerance is a large relative error, so the tolerance is
+            // tightened to one absolute step there.
+            bool uniformScale = IsUniform(s, DeltaChangeGate.IsSmallScale(s) ? Serializer.AbsoluteScaleStep : UniformScaleEpsilon);
 
             if (position && rotation && scale)
             {
@@ -280,10 +286,12 @@ namespace MoodyBlues
             return Serializer.SerializeTrueScale(objectId, s, destination);
         }
 
-        private static bool IsUniform(Vector3 v)
+        private static bool IsUniform(Vector3 v) => IsUniform(v, UniformScaleEpsilon);
+
+        private static bool IsUniform(Vector3 v, float epsilon)
         {
-            return Mathf.Abs(v.x - v.y) < UniformScaleEpsilon
-                && Mathf.Abs(v.y - v.z) < UniformScaleEpsilon;
+            return Mathf.Abs(v.x - v.y) < epsilon
+                && Mathf.Abs(v.y - v.z) < epsilon;
         }
 
         /// <summary>

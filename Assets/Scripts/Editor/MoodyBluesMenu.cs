@@ -83,6 +83,28 @@ namespace MoodyBlues.EditorTools
             MoodyBluesSceneExport.UploadInBackground(pending);
         }
 
+        [MenuItem(Root + "Collect Prefabs", priority = 23)]
+        internal static void CollectPrefabs()
+        {
+            List<Scene> scenes = MoodyBluesPrefabLibraryService.OpenRecorderScenes();
+            if (scenes.Count == 0)
+            {
+                EditorUtility.DisplayDialog(Title, "No open scene has a MoodyBluesSessionManager.", "OK");
+                return;
+            }
+
+            foreach (Scene scene in scenes)
+            {
+                MoodyBluesRuntimeManager manager = MoodyBluesPrefabLibraryService.FindManager(scene);
+                if (manager == null)
+                {
+                    Debug.LogWarning($"MoodyBlues: scene '{scene.name}' has no MoodyBluesRuntimeManager. Add one, then collect again.");
+                    continue;
+                }
+                MoodyBluesPrefabLibraryService.CollectNow(manager);
+            }
+        }
+
         [MenuItem(Root + "Validate Scenes", priority = 41)]
         internal static void ValidateScenes()
         {
@@ -126,10 +148,12 @@ namespace MoodyBlues.EditorTools
                 }
             }
 
+            MoodyBluesPrefabLibraryService.Validation.Begin();
             bool opened = MoodyBluesSceneExport.WithEachSceneOpen(scenes, scene =>
             {
                 issues += ValidateOpenScene(scene, report);
             }, "Validate Scenes");
+            issues += MoodyBluesPrefabLibraryService.Validation.End(report);
 
             if (!opened) report.AppendLine("Renderers were not checked: an open scene has unsaved changes.");
 
@@ -144,7 +168,7 @@ namespace MoodyBlues.EditorTools
 
         private static int ValidateOpenScene(Scene scene, StringBuilder report)
         {
-            int issues = 0;
+            int issues = MoodyBluesPrefabLibraryService.Validation.Check(scene, report);
             var renderers = new List<Renderer>();
             foreach (GameObject root in scene.GetRootGameObjects())
             {

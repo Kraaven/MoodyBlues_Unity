@@ -77,7 +77,7 @@ namespace MoodyBlues.EditorTools
 
                 if (req.responseCode == 404)
                 {
-                    return (false, $"{connection.DisplayHost} answered, but it is not a MoodyBlues server (or an older version). Check the connection string.");
+                    return (false, $"{connection.DisplayHost} answered, but it is not a MoodyBlues server (or an older version). Check the key.");
                 }
 
                 if (req.responseCode > 0)

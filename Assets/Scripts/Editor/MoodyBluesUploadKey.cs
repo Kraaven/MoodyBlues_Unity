@@ -21,7 +21,7 @@ namespace MoodyBlues.EditorTools
         public const string FilePath = "UserSettings/MoodyBluesUploadKey.txt";
 
         public const string NotSetMessage =
-            "No upload key is set, so scenes cannot be uploaded. Copy the upload connection string from your project's " +
+            "No upload key is set, so scenes cannot be uploaded. Copy the upload key from your project's " +
             "page in the MoodyBlues dashboard into MoodyBlues > Settings (it is stored in " + FilePath + ", which stays out of " +
             "version control), or set the " + EnvironmentVariable + " environment variable.";
 

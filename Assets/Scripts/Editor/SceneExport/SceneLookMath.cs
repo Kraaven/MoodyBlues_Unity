@@ -22,6 +22,19 @@ namespace MoodyBlues
         };
 
         /// <summary>
+        /// The node.extras <c>shadowCasting</c> value of a renderer's shadow casting mode; null for On, the default,
+        /// which is not written. A ShadowsOnly renderer is not drawn itself in Unity; the viewer draws it as
+        /// an ordinary caster (it has no way to cast without drawing).
+        /// </summary>
+        public static string ShadowCastingName(UnityEngine.Rendering.ShadowCastingMode mode) => mode switch
+        {
+            UnityEngine.Rendering.ShadowCastingMode.Off => "off",
+            UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly => "shadowsOnly",
+            UnityEngine.Rendering.ShadowCastingMode.TwoSided => "twoSided",
+            _ => null,
+        };
+
+        /// <summary>
         /// Converts Unity's <c>renderer.lightmapScaleOffset</c> (x, y = scale, z, w = offset, in Unity
         /// UV space) to glTF UV space: <c>lightmapUV = TEXCOORD_1 * (sx, sy) + (ox, oy)</c>.
         /// UnityGLTF writes mesh.uv2 as TEXCOORD_1 with V flipped (v' = 1 - v) and the lightmap image

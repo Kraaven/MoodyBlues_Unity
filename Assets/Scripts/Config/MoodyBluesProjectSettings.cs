@@ -24,12 +24,12 @@ namespace MoodyBlues
         public const string AssetPath = "Assets/Resources/" + ResourceName + ".asset";
 
         public const string NotSetMessage =
-            "MoodyBlues is not connected to a project. Copy the record connection string from your project's page in the " +
+            "MoodyBlues is not connected to a project. Copy the record key from your project's page in the " +
             "MoodyBlues dashboard and paste it into MoodyBlues > Settings.";
 
-        [Tooltip("The record connection string from your project's page in the MoodyBlues dashboard, e.g. " +
-                 "https://mbr_...@moodyblues.example.com. It names the server and holds the project's record key. " +
-                 "The record key can only start recordings, but it ships inside builds; rotate it in the dashboard " +
+        [Tooltip("The record key from your project's page in the MoodyBlues dashboard, e.g. " +
+                 "https://mbr_...@moodyblues.example.com. It also names the server. " +
+                 "It can only start recordings, but it ships inside builds; rotate it in the dashboard " +
                  "if a build leaks.")]
         [SerializeField] private string recordConnectionString = "";
 
@@ -115,7 +115,7 @@ namespace MoodyBlues
             if (!Uri.TryCreate(trimmed, UriKind.Absolute, out Uri uri) ||
                 (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp))
             {
-                error = $"The {kind} connection string should look like https://{expectedPrefix}...@your-server. Copy it again from the project page of the dashboard.";
+                error = $"The {kind} key should look like https://{expectedPrefix}...@your-server. Copy it again from the project page of the dashboard.";
                 return false;
             }
 
@@ -125,26 +125,26 @@ namespace MoodyBlues
                 : null;
             if (actualPrefix != null && actualPrefix != expectedPrefix)
             {
-                error = $"This is a {KindName(actualPrefix)} connection string ({actualPrefix}...), but the {kind} one " +
-                        $"({expectedPrefix}...) is needed here. Copy the {kind} connection string from the project page of the dashboard.";
+                error = $"This is a {KindName(actualPrefix)} key ({actualPrefix}...), but the {kind} key " +
+                        $"({expectedPrefix}...) is needed here. Copy the {kind} key from the project page of the dashboard.";
                 return false;
             }
 
             if (!key.StartsWith(expectedPrefix, StringComparison.Ordinal) || key.Contains(":"))
             {
-                error = $"The connection string has no {kind} key (the {expectedPrefix}... part before the @). Copy it again from the project page of the dashboard.";
+                error = $"The {kind} key is missing its {expectedPrefix}... part before the @. Copy it again from the project page of the dashboard.";
                 return false;
             }
 
             if (!string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment))
             {
-                error = "The connection string should not contain ? or #. Copy it again from the project page of the dashboard.";
+                error = "The key should not contain ? or #. Copy it again from the project page of the dashboard.";
                 return false;
             }
 
             if (uri.Scheme == Uri.UriSchemeHttp && !IsLocalHost(uri))
             {
-                error = $"The connection string uses plain http:// to {uri.Host}, which would send the key unencrypted. " +
+                error = $"The key uses plain http:// to {uri.Host}, which would send it unencrypted. " +
                         "Use an https:// server. (http:// is only accepted for localhost, 127.0.0.1 and ::1.)";
                 return false;
             }
@@ -166,7 +166,7 @@ namespace MoodyBlues
             parsed = null;
             if (!Uri.TryCreate(BaseUrl, UriKind.Absolute, out Uri baseUri))
             {
-                error = "the connection string is not a valid URL";
+                error = "the key is not a valid URL";
                 return false;
             }
 
@@ -186,7 +186,7 @@ namespace MoodyBlues
 
             if (!string.Equals(uri.Host, baseUri.Host, StringComparison.OrdinalIgnoreCase) || uri.Port != baseUri.Port)
             {
-                error = $"the server named {uri.Authority}, which is not the connection string's server ({baseUri.Authority})";
+                error = $"the server named {uri.Authority}, which is not the key's server ({baseUri.Authority})";
                 return false;
             }
 

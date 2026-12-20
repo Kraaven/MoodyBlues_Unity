@@ -1,0 +1,30 @@
+{
+    "name": "MoodyBlues.Tests.ObjectHooks.EditMode",
+    "rootNamespace": "MoodyBlues.Tests.ObjectHooks.EditMode",
+    "references": [
+        "MoodyBlues",
+        "MoodyBlues.Tests.ObjectHooks",
+        "Unity.MoodyBlues.CodeGen",
+        "UnityEngine.TestRunner",
+        "UnityEditor.TestRunner"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": true,
+    "precompiledReferences": [
+        "nunit.framework.dll",
+        "Mono.Cecil.dll",
+        "Mono.Cecil.Mdb.dll",
+        "Mono.Cecil.Pdb.dll",
+        "Mono.Cecil.Rocks.dll"
+    ],
+    "autoReferenced": false,
+    "defineConstraints": [
+        "UNITY_INCLUDE_TESTS"
+    ],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

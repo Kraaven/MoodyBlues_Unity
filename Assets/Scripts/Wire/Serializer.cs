@@ -196,7 +196,10 @@ namespace MoodyBlues
 
         /// <summary>The change gate for the current ranges (see <see cref="DeltaChangeGate"/>).</summary>
         public static DeltaChangeGate ChangeGate =>
-            new DeltaChangeGate(DeltaPositionRange, DeltaRotationComponentRange, DeltaScaleRange);
+            new DeltaChangeGate(DeltaPositionRange, DeltaRotationComponentRange, DeltaScaleRange, ScaleMin, ScaleMax);
+
+        /// <summary>The step of the 16-bit absolute scale encoding for the current range.</summary>
+        public static float AbsoluteScaleStep => (ScaleMax - ScaleMin) / DeltaChangeGate.AbsoluteScaleMaxCode;
 
         #endregion
 
@@ -266,9 +269,7 @@ namespace MoodyBlues
         private static uint QuantizeUnsigned(float value, float min, float max, int bits)
         {
             uint maxValue = (1u << bits) - 1u;
-            float remapped = RemapRange(value, min, max, 0f, maxValue);
-            remapped = Mathf.Clamp(remapped, 0f, maxValue);
-            return (uint)Mathf.RoundToInt(remapped);
+            return (uint)Quantization.UnsignedCode(value, min, max, (int)maxValue);
         }
 
         private static float DequantizeUnsigned(uint value, float min, float max, int bits)

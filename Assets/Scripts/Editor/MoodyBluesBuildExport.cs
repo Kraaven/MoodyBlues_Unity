@@ -42,7 +42,7 @@ namespace MoodyBlues.EditorTools
 
             if (!MoodyBluesProjectSettings.TryGetRecordConnection(out _, out string connectionError))
             {
-                Debug.LogWarning($"MoodyBlues: {connectionError} This build has no record connection string, so it will not record.");
+                Debug.LogWarning($"MoodyBlues: {connectionError} This build has no record key, so it will not record.");
             }
 
             var toExport = new List<string>();

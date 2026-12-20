@@ -1,0 +1,18 @@
+{
+    "name": "MoodyBlues.Tests.ObjectHooks.Fixtures.AssemblyIgnored",
+    "rootNamespace": "MoodyBlues.Tests.ObjectHooks.Fixtures",
+    "references": [
+        "MoodyBlues"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [
+        "UNITY_INCLUDE_TESTS"
+    ],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

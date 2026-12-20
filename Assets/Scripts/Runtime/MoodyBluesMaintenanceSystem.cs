@@ -29,7 +29,21 @@ namespace MoodyBlues
         /// </summary>
         public const double KeepAliveIntervalSeconds = 5.0;
 
-        private static readonly int[] ReconnectBackoffMillis = { 1000, 2000, 4000, 8000 };
+        /// <summary>
+        /// How long a lost connection is retried, in real time. The backend keeps a session open for
+        /// 60 s without a message, so retrying for about as long loses nothing it would not lose anyway.
+        /// </summary>
+        public static readonly TimeSpan ReconnectWindow = TimeSpan.FromSeconds(60);
+
+        /// <summary>A send on the socket for longer than this means the uplink is dead.</summary>
+        private static readonly TimeSpan SendStallLimit = TimeSpan.FromSeconds(15);
+
+        // 1 s, 2 s, 4 s, 8 s, then every 8 s until the window closes.
+        private const int MaxBackoffMillis = 8000;
+
+        /// <summary>The wait before retry number <paramref name="attempt"/> (0-based).</summary>
+        public static int BackoffMillis(int attempt) =>
+            attempt >= 3 ? MaxBackoffMillis : 1000 << Math.Max(0, attempt);
 
         private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(2);
 
@@ -46,6 +60,10 @@ namespace MoodyBlues
         private bool _stopping;
         private bool _reconnecting;
         private int _reconnectAttempt;
+
+        // Start of the current retry window; null while connected. Wall-clock (real) time, so it
+        // does not depend on the attempt count and OnResumed can restart it after a pause.
+        private DateTime? _reconnectWindowStartUtc;
 
         public MoodyBluesMaintenanceSystem(MoodyBluesStreamer streamer)
         {
@@ -72,7 +90,7 @@ namespace MoodyBlues
                     if (await _streamer.ConnectAsync()) return;
                     if (_ended) return;
 
-                    int delay = ReconnectBackoffMillis[Math.Min(attempt, ReconnectBackoffMillis.Length - 1)];
+                    int delay = BackoffMillis(attempt);
                     attempt++;
 
                     if (DateTime.UtcNow + TimeSpan.FromMilliseconds(delay) >= deadlineUtc)
@@ -90,7 +108,7 @@ namespace MoodyBlues
             }
             catch (Exception ex)
             {
-                Debug.LogError($"MoodyBluesMaintenanceSystem: failed to start the session - {ex}");
+                Debug.LogError($"MoodyBluesMaintenanceSystem: failed to start the recording - {ex}");
                 if (!_ended) _streamer.NotifyFailed();
             }
             finally
@@ -116,21 +134,58 @@ namespace MoodyBlues
         {
             if (_ended) return;
 
+            _streamer.AbortIfSendStalled(SendStallLimit);
+
             _keepAliveAccumulator += unscaledDeltaTime;
             if (_keepAliveAccumulator < KeepAliveIntervalSeconds) return;
             _keepAliveAccumulator = 0.0;
 
             if (!_streamer.IsConnected)
             {
-                BeginReconnect();
+                if (!_streamer.IsTerminal) BeginReconnect();
                 return;
             }
 
             _reconnectAttempt = 0;
+            _reconnectWindowStartUtc = null;
             _streamer.EnqueueKeepAlive(gameTimeSeconds);
 
             // Push whatever is pending, not just a full packet. Bounds crash loss to one interval.
             _streamer.FlushTail();
+        }
+
+        /// <summary>
+        /// The app went to the background (OnApplicationPause(true)): sends the buffered tail now,
+        /// blocking for a short bound, because the OS may suspend the process before an
+        /// asynchronous send completes.
+        /// </summary>
+        public void OnPaused()
+        {
+            if (_ended || !_streamer.IsConnected) return;
+            _streamer.FlushTailBlocking(MoodyBluesStreamer.PauseFlushTimeout);
+        }
+
+        /// <summary>
+        /// The app came back to the foreground: checks the connection at once instead of at the next
+        /// keepalive, since a socket that died while suspended still reads as open until something
+        /// is sent on it. A retry already running gets a fresh window starting now, so time spent
+        /// suspended does not count against it.
+        /// </summary>
+        public void OnResumed(double gameTimeSeconds)
+        {
+            if (_ended) return;
+
+            if (_reconnecting)
+            {
+                _reconnectWindowStartUtc = DateTime.UtcNow;
+                _reconnectAttempt = 0;
+                return;
+            }
+
+            // Due now: the keepalive (a send, which is what exposes a dead socket) and, if the
+            // socket is already known to be down, the reconnect.
+            _keepAliveAccumulator = KeepAliveIntervalSeconds;
+            Tick(0f, gameTimeSeconds);
         }
 
         /// <summary>
@@ -228,38 +283,49 @@ namespace MoodyBlues
         private async void BeginReconnect()
         {
             // async void: fire-and-forget retry loop, fully wrapped.
-            if (_reconnecting || _ended) return;
+            if (_reconnecting || _ended || _streamer.IsTerminal) return;
             _reconnecting = true;
+            _reconnectAttempt = 0;
+            _reconnectWindowStartUtc ??= DateTime.UtcNow;
 
             try
             {
-                while (!_ended && _reconnectAttempt < ReconnectBackoffMillis.Length)
+                while (!_ended && !_streamer.IsTerminal)
                 {
-                    int delay = ReconnectBackoffMillis[_reconnectAttempt];
+                    TimeSpan elapsed = DateTime.UtcNow - _reconnectWindowStartUtc.Value;
+                    int delay = BackoffMillis(_reconnectAttempt);
+                    if (elapsed + TimeSpan.FromMilliseconds(delay) > ReconnectWindow) break;
+
                     _reconnectAttempt++;
 
                     _streamer.NotifyReconnecting();
                     Debug.LogWarning(
                         $"MoodyBluesMaintenanceSystem: connection lost, retrying in {delay}ms " +
-                        $"(attempt {_reconnectAttempt}/{ReconnectBackoffMillis.Length}). Events keep buffering meanwhile.");
+                        $"(attempt {_reconnectAttempt}, {elapsed.TotalSeconds:0}s of {ReconnectWindow.TotalSeconds:0}s used). " +
+                        "Events keep buffering meanwhile.");
 
                     await Task.Delay(delay);
-                    if (_ended) return;
+                    if (_ended || _streamer.IsTerminal) return;
 
                     if (await _streamer.ConnectAsync())
                     {
                         Debug.Log("MoodyBluesMaintenanceSystem: reconnected.");
                         _reconnectAttempt = 0;
+                        _reconnectWindowStartUtc = null;
                         return;
                     }
+
+                    // OnResumed may have restarted the window while this attempt was in flight;
+                    // the loop reads it afresh each time round.
                 }
 
-                if (!_ended)
+                if (!_ended && !_streamer.IsTerminal)
                 {
                     _streamer.NotifyFailed();
                     Debug.LogError(
-                        "MoodyBluesMaintenanceSystem: gave up reconnecting. Recording has stopped for this run; " +
-                        "the backend keeps what it received and marks the session as truncated.");
+                        $"MoodyBluesMaintenanceSystem: gave up reconnecting after {ReconnectWindow.TotalSeconds:0}s. " +
+                        "Recording has stopped for this run; the backend keeps what it received and marks " +
+                        "the recording as truncated.");
                 }
             }
             catch (Exception ex)

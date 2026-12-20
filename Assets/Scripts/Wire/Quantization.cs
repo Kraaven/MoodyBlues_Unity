@@ -28,6 +28,18 @@ namespace MoodyBlues
             return Mathf.RoundToInt(scaled);
         }
 
+        /// <summary>
+        /// The unsigned code of the linear [min, max] -> [0, maxCode] remap used by the absolute
+        /// scale fields: round(clamp((v - min) / (max - min) * maxCode, 0, maxCode)).
+        /// </summary>
+        public static int UnsignedCode(float value, float min, float max, int maxCode)
+        {
+            if (Mathf.Approximately(max, min)) return 0;
+            float normalized = (value - min) / (max - min);
+            float remapped = normalized * (float)maxCode;
+            return Mathf.RoundToInt(Mathf.Clamp(remapped, 0f, (float)maxCode));
+        }
+
         public static uint QuantizeSigned(float value, float range, int bits)
         {
             int levels = SignedLevels(bits);
@@ -55,6 +67,11 @@ namespace MoodyBlues
     /// it (Spec.md Section 9.1). Sub-half-step motion therefore accumulates against the unchanged
     /// baseline until it crosses half a step, so a stopped object emits nothing.
     ///
+    /// Small scales are the exception (see <see cref="SmallScaleThreshold"/>): a delta step of
+    /// range/127 (about 0.0079 by default) is a large relative error on a scale of 0.01, and a
+    /// delta can integrate to a negative scale. When the current scale is small, "changed" means
+    /// the 16-bit absolute scale code differs, and the encoder sends an absolute scale event.
+    ///
     /// A plain struct of steps so <see cref="TransformDiffJob"/> can carry it as a field and
     /// Burst-compile the checks. Build it with <see cref="Serializer.ChangeGate"/>.
     /// </summary>
@@ -63,15 +80,27 @@ namespace MoodyBlues
         public const int PositionLevelsXZ = 1023; // 11 bits
         public const int PositionLevelsY = 511;   // 10 bits
         public const int RotationLevels = 127;    // 8 bits
-                public const int ScaleLevels = 127;       // 8 bits
+        public const int ScaleLevels = 127;       // 8 bits
+        public const int AbsoluteScaleMaxCode = 65535; // 16 bits
+
+        /// <summary>
+        /// A scale with any component whose magnitude is below this is sent absolute, never as a
+        /// delta. Half a delta step is the worst-case error of a delta (0.0039 at the default
+        /// range), which is 1.6% of 0.25 and grows fast below it; the absolute step is about 0.00017.
+        /// </summary>
+        public const float SmallScaleThreshold = 0.25f;
 
         private readonly float _positionStepXZ;
         private readonly float _positionStepY;
         private readonly float _rotationStep;
         private readonly float _scaleStep;
+        private readonly float _scaleMin;
+        private readonly float _scaleMax;
 
-        public DeltaChangeGate(float deltaPositionRange, float deltaRotationComponentRange, float deltaScaleRange)
+        public DeltaChangeGate(float deltaPositionRange, float deltaRotationComponentRange, float deltaScaleRange, float scaleMin, float scaleMax)
         {
+            _scaleMin = scaleMin;
+            _scaleMax = scaleMax;
             _positionStepXZ = Quantization.SignedStep(deltaPositionRange, PositionLevelsXZ);
             _positionStepY = Quantization.SignedStep(deltaPositionRange, PositionLevelsY);
             _rotationStep = Quantization.SignedStep(deltaRotationComponentRange, RotationLevels);
@@ -86,8 +115,24 @@ namespace MoodyBlues
                 || Quantization.SignedCode(d.z, _positionStepXZ, PositionLevelsXZ) != 0;
         }
 
+        /// <summary>True if any component's magnitude is below <see cref="SmallScaleThreshold"/>.</summary>
+        public static bool IsSmallScale(Vector3 scale) =>
+            Mathf.Abs(scale.x) < SmallScaleThreshold
+            || Mathf.Abs(scale.y) < SmallScaleThreshold
+            || Mathf.Abs(scale.z) < SmallScaleThreshold;
+
         public bool ScaleChanged(Vector3 current, Vector3 last)
         {
+            if (IsSmallScale(current))
+            {
+                // Compared as the absolute codes the receiver would hold. A baseline that is the
+                // decoded value of the current one re-quantizes to the same code, so a resting
+                // object stays silent.
+                return Quantization.UnsignedCode(current.x, _scaleMin, _scaleMax, AbsoluteScaleMaxCode) != Quantization.UnsignedCode(last.x, _scaleMin, _scaleMax, AbsoluteScaleMaxCode)
+                    || Quantization.UnsignedCode(current.y, _scaleMin, _scaleMax, AbsoluteScaleMaxCode) != Quantization.UnsignedCode(last.y, _scaleMin, _scaleMax, AbsoluteScaleMaxCode)
+                    || Quantization.UnsignedCode(current.z, _scaleMin, _scaleMax, AbsoluteScaleMaxCode) != Quantization.UnsignedCode(last.z, _scaleMin, _scaleMax, AbsoluteScaleMaxCode);
+            }
+
             Vector3 d = current - last;
             return Quantization.SignedCode(d.x, _scaleStep, ScaleLevels) != 0
                 || Quantization.SignedCode(d.y, _scaleStep, ScaleLevels) != 0
