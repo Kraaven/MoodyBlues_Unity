@@ -90,6 +90,12 @@ namespace MoodyBlues
             ObjectEvents.EndSpawn(original, cloneGameObject);
         }
 
+        private static void EndCreate(GameObject created, string how)
+        {
+            Note("@EndCreate", created);
+            ObjectEvents.EndCreate(created, how);
+        }
+
         private static void Destroying(GameObject go)
         {
             Note("@Destroying", go);

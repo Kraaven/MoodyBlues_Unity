@@ -559,6 +559,7 @@ namespace MoodyBlues
         /// </summary>
         internal void WriteStartSnapshot(MoodyBluesStreamer streamer)
         {
+            EnsureParentsTracked();
             streamer.EnqueueTimeStamp(Time.timeAsDouble);
 
             var baselines = new Dictionary<ushort, TrackedState>(_transformById.Count);
@@ -575,11 +576,7 @@ namespace MoodyBlues
             // whose parent changed. Before any delete (see the summary).
             foreach ((ushort id, ushort parentId) in deferredReparents)
             {
-                Transform t = _transformById[id];
-                TransformEncodeResult encoded = streamer.EnqueueReparentObject(
-                    id, parentId, t.localPosition, t.localRotation, t.localScale, stampTime: false);
-                AccumulateEncodeDiagnostics(encoded, id);
-                baselines[id] = TrackedState.From(encoded);
+                baselines[id] = WriteReparent(streamer, id, _transformById[id], parentId, stampTime: false);
                 _sessionReparented.Add(id);
             }
 
@@ -594,12 +591,9 @@ namespace MoodyBlues
                 if (ReferenceEquals(t.parent, load.Parent)) continue;
 
                 ushort parentId = 0;
-                if (t.parent != null) _idByTransform.TryGetValue(t.parent, out parentId);
+                if (t.parent != null) TryGetIdForTransform(t.parent, out parentId);
 
-                TransformEncodeResult encoded = streamer.EnqueueReparentObject(
-                    id, parentId, t.localPosition, t.localRotation, t.localScale, stampTime: false);
-                AccumulateEncodeDiagnostics(encoded, id);
-                baselines[id] = TrackedState.From(encoded);
+                baselines[id] = WriteReparent(streamer, id, t, parentId, stampTime: false);
                 _sessionReparented.Add(id);
             }
 
@@ -681,6 +675,31 @@ namespace MoodyBlues
         }
 
         /// <summary>
+        /// Registers every untracked parent of a tracked object as a spawn of the empty template,
+        /// the same thing the live hooks do (ObjectEvents.TrackParent), so a recording started
+        /// later describes the scene exactly as a live one did. Reparents done behind the hooks
+        /// are caught here. Registers only; WriteSpawns writes the events.
+        /// </summary>
+        private void EnsureParentsTracked()
+        {
+            if (_emptyTemplate == null) return;
+
+            var tracked = new List<Transform>(_transformById.Count);
+            foreach (KeyValuePair<ushort, Transform> entry in _transformById)
+            {
+                if (entry.Value != null) tracked.Add(entry.Value);
+            }
+
+            foreach (Transform t in tracked)
+            {
+                if (t != null) ObjectEvents.TrackParent(this, t.parent, emit: false, out _);
+            }
+
+            // The new spawns are pending: the snapshot sets baselines on the capture set.
+            DrainPendingMutations();
+        }
+
+        /// <summary>
         /// Instantiates every live spawn, ascending ObjectID (see the snapshot's step 1). With
         /// <paramref name="describePose"/> the spawn children's poses and visibility are described
         /// too; the reconnect re-send leaves that to the transform resync and its own visibility pass.
@@ -724,7 +743,8 @@ namespace MoodyBlues
 
                 ushort parentId = 0;
                 bool deferParent = false;
-                if (t.parent != null && _idByTransform.TryGetValue(t.parent, out ushort trackedParent))
+                ushort trackedParent = 0;
+                if (t.parent != null && TryGetIdForTransform(t.parent, out trackedParent))
                 {
                     if (_loadStates.ContainsKey(trackedParent) || emittedSpawns.Contains(trackedParent)) parentId = trackedParent;
                     else deferParent = true;
@@ -734,7 +754,9 @@ namespace MoodyBlues
                 bool localPoseSent = true;
                 if (parentId == 0)
                 {
-                    // At the root on the receiver, so the pose has to be in world space.
+                    // At the root on the receiver, so the pose has to be in world space. For a spawn
+                    // under a parent that is tracked this only happens when the parent is spawned
+                    // later (deferParent); otherwise only when the parent could not be tracked.
                     encoded = streamer.EnqueueInstantiateObject(id, templateId, 0, t.position, t.rotation, t.lossyScale, stampTime: false);
                     localPoseSent = t.parent == null;
                 }
@@ -748,11 +770,11 @@ namespace MoodyBlues
                 emittedSpawns.Add(id);
                 emittedRoots.Add(id);
 
-                // What the receiver decoded, not the true float. The exception is a spawn under an
-                // untracked parent: it was sent in world space while the baseline is local space, a
-                // mismatch that predates this and is left as the true local pose.
+                // What the receiver decoded, not the true float. The exception is a spawn sent in
+                // world space (under a parent that could not be tracked, see EnsureParentsTracked):
+                // the capture tick samples local space, so its baseline is the true local pose.
                 baselines[id] = localPoseSent ? TrackedState.From(encoded) : TrackedState.FromTransform(t);
-                if (deferParent) deferredReparents.Add((id, _idByTransform[t.parent]));
+                if (deferParent) deferredReparents.Add((id, trackedParent));
 
                 DescribeSpawnPartsForSnapshot(streamer, id, emittedSpawns, deferredReparents, deadParts, describePose);
             }
@@ -802,6 +824,7 @@ namespace MoodyBlues
         /// </summary>
         private void ResendSessionState(MoodyBluesStreamer streamer)
         {
+            EnsureParentsTracked();
             streamer.EnqueueTimeStamp(Time.timeAsDouble);
 
             // Spawns. A spawn the receiver never got is created now (at its current pose);
@@ -827,12 +850,9 @@ namespace MoodyBlues
                 if (!TryGetTransform(id, out Transform t)) continue;
 
                 ushort parentId = 0;
-                if (t.parent != null) _idByTransform.TryGetValue(t.parent, out parentId);
+                if (t.parent != null) TryGetIdForTransform(t.parent, out parentId);
 
-                TransformEncodeResult encoded = streamer.EnqueueReparentObject(
-                    id, parentId, t.localPosition, t.localRotation, t.localScale, stampTime: false);
-                AccumulateEncodeDiagnostics(encoded, id);
-                SetBaseline(id, TrackedState.From(encoded));
+                SetBaseline(id, WriteReparent(streamer, id, t, parentId, stampTime: false));
             }
 
             foreach (ushort id in _sessionDeleted)
@@ -886,7 +906,7 @@ namespace MoodyBlues
 
                 var templateParentId = (ushort)(rootId + nodes[i].Parent);
                 ushort parentId = 0;
-                if (t.parent != null) _idByTransform.TryGetValue(t.parent, out parentId);
+                if (t.parent != null) TryGetIdForTransform(t.parent, out parentId);
                 if (parentId != templateParentId) deferredReparents.Add((id, parentId));
             }
         }

@@ -25,11 +25,27 @@ namespace MoodyBlues
     /// the GLB needs them), or virtual ones, read straight from the prefab assets
     /// (<see cref="Collect(Scene, List{Node}, Transform, IReadOnlyList{GameObject})"/>), which is
     /// what the running game uses so it never instantiates templates.
+    ///
+    /// The library always starts with one built-in template, <see cref="EmptyTemplateName"/>: a bare
+    /// node with an identity pose. It is not a prefab of the user's library, so it cannot be dropped
+    /// by the collector, and it exists whenever the scene has a library host (even with no library
+    /// asset). Objects the recorder has no prefab for (<c>new GameObject</c>, parents it had to
+    /// invent) are spawned from it. Both forms of the walk add it as the library's first child.
     /// </summary>
     public static class SceneWalk
     {
         public const string EditorOnlyTag = "EditorOnly";
         public const string LibraryRootName = "PrefabInstanceLibrary";
+
+        /// <summary>
+        /// Name of the built-in empty template, the first child of the library. Reserved: it is a
+        /// name no library prefab should use, though a clash would only look confusing, never break
+        /// anything, since templates are told apart by ObjectID.
+        /// </summary>
+        public const string EmptyTemplateName = "MoodyBlues.Empty";
+
+        /// <summary><see cref="Node.Template"/> of the built-in empty template.</summary>
+        public const int EmptyTemplate = -2;
 
         /// <summary>One object of the walk. Its ObjectID is its index in the list plus one.</summary>
         public struct Node
@@ -53,7 +69,18 @@ namespace MoodyBlues
             public Vector3 Scale;
             public bool ActiveSelf;
 
-            /// <summary>For a virtual template node: the prefab's index in the library list. -1 otherwise.</summary>
+            /// <summary>
+            /// True when the object has a RectTransform or sits anywhere under one that was walked.
+            /// UI objects are walked like any other (ID, sibling index), but their layout depends on
+            /// the screen size and on when CanvasScaler and layout groups run, so the structural hash
+            /// ignores them.
+            /// </summary>
+            public bool IsUi;
+
+            /// <summary>
+            /// For a virtual template node: the prefab's index in the library list, or
+            /// <see cref="EmptyTemplate"/> for the built-in empty template. -1 otherwise.
+            /// </summary>
             public int Template;
 
             /// <summary>True for the nodes of a virtual library: they have an ID but no Transform.</summary>
@@ -122,6 +149,7 @@ namespace MoodyBlues
                 Rotation = t.localRotation,
                 Scale = t.localScale,
                 ActiveSelf = t.gameObject.activeSelf,
+                IsUi = t is RectTransform || (parent >= 0 && into[parent].IsUi),
                 Template = template,
             });
 
@@ -161,7 +189,21 @@ namespace MoodyBlues
                 Template = -1,
             });
 
-            int walked = 0;
+            // The built-in empty template, always first; BuildTemplateLibrary builds the same node for real.
+            into.Add(new Node
+            {
+                Transform = null,
+                Name = EmptyTemplateName,
+                Parent = libraryIndex,
+                SiblingIndex = 0,
+                Position = Vector3.zero,
+                Rotation = Quaternion.identity,
+                Scale = Vector3.one,
+                ActiveSelf = true,
+                Template = EmptyTemplate,
+            });
+
+            int walked = 1;
             if (prefabs != null)
             {
                 for (int i = 0; i < prefabs.Count; i++)

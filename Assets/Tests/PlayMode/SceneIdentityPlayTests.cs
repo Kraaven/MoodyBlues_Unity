@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using NUnit.Framework;
 using UnityEngine;
 using UnityEngine.TestTools;
+using UnityEngine.UI;
 using Object = UnityEngine.Object;
 
 namespace MoodyBlues.Tests.PlayMode
@@ -146,6 +147,39 @@ namespace MoodyBlues.Tests.PlayMode
             Assert.AreEqual(realCount, virtualCount);
             Assert.AreEqual(real, virtualForm);
             Assert.AreEqual(real, Manager.StructuralHash, "the running game must hash like the editor export");
+        }
+
+        [UnityTest]
+        public IEnumerator ScreenSpaceCanvasWithScaler_HashMatchesTheWalkAfterTheScalerApplied()
+        {
+            GameObject root = Inactive("Root");
+            GameObject cube = Child("Cube", root.transform, new Vector3(1f, 2f, 3f));
+            var canvasGo = new GameObject("Canvas", typeof(Canvas), typeof(CanvasScaler));
+            canvasGo.transform.SetParent(root.transform, false);
+            canvasGo.GetComponent<Canvas>().renderMode = RenderMode.ScreenSpaceOverlay;
+            CanvasScaler scaler = canvasGo.GetComponent<CanvasScaler>();
+            scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+            scaler.referenceResolution = new Vector2(123f, 456f); // unlike any screen, so scaling must change the pose
+            var button = new GameObject("Button", typeof(RectTransform));
+            button.transform.SetParent(canvasGo.transform, false);
+            AddManager(root.transform);
+
+            string saved = WalkHash(null, out _);
+            Vector3 poseBefore = canvasGo.transform.localScale;
+            Vector2 sizeBefore = canvasGo.GetComponent<RectTransform>().sizeDelta;
+
+            root.SetActive(true);
+            yield return null;
+            yield return null;
+            yield return null;
+
+            bool moved = canvasGo.transform.localScale != poseBefore || canvasGo.GetComponent<RectTransform>().sizeDelta != sizeBefore;
+            Assert.IsTrue(moved, "the canvas pose must have changed after the scaler ran, otherwise this test proves nothing");
+
+            string after = WalkHash(null, out _);
+            Assert.AreEqual(after, Manager.StructuralHash, "UI layout must not influence the hash");
+            Assert.AreEqual(saved, Manager.StructuralHash);
+            Assert.IsNotNull(cube);
         }
 
         [UnityTest]

@@ -452,7 +452,8 @@ namespace MoodyBlues.EditorTools.RuntimeProfiler
 
                 if (t == null)
                 {
-                    if (!info.Dead) OnTrackedDead(id, ref info);
+                    // An empty spawn that got a RectTransform: the recorder rebinds its ID at the next tick.
+                    if (!info.Dead && !_session.IsEmptyOwnerAlive(id)) OnTrackedDead(id, ref info);
                     continue;
                 }
 
@@ -658,7 +659,8 @@ namespace MoodyBlues.EditorTools.RuntimeProfiler
 
             if (c.Recorded)
             {
-                string how = "It was not created through the hooks (a raw Instantiate or AddComponent from an assembly the hooks do not reach, an Inspector UnityEvent, a package), so the recording does not know it exists.";
+                string how = "It was not created through the hooks (a raw Instantiate or new GameObject from an assembly the hooks do not reach, an Inspector UnityEvent, a package), so the recording does not know it exists. " +
+                             "It is picked up, as an empty object, only if something tracked is put under it.";
                 _sink(new Finding
                 {
                     Category = ProfilerCategory.Created,
@@ -724,7 +726,8 @@ namespace MoodyBlues.EditorTools.RuntimeProfiler
                     Key = $"replaced:{id}",
                     Title = ProfilerAdvice.TitleFor(ProfilerCategory.Replaced, "replaced:"),
                     Message = $"The Transform of '{name}' (ObjectID {id}) was replaced, usually by a RectTransform when a UI component was added. The GameObject lives but the recorder lost its Transform, " +
-                              "so the replay deletes the object and everything under it. It stays deleted: it has no ObjectID any more." +
+                              "so the replay deletes the object and everything under it. It stays deleted: it has no ObjectID any more. " +
+                              "(Objects made with new GameObject survive this: only scene objects and prefab clones are affected.)" +
                               (recording ? string.Empty : " Nothing is recording right now; the next recording will not show it either."),
                     ObjectPath = PathOf(survivor.transform),
                     Target = survivor,

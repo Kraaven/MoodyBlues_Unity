@@ -118,6 +118,10 @@ skip the event, because it cannot know its length -- see Section 10.3.
 - The client refuses to allocate past 65535 rather than wrapping. Objects spawned after exhaustion
   are not recorded; the session continues. (A ushort wrap would land on 0, the padding marker, and
   corrupt the stream.)
+- Every object the client creates for the recorder -- a spawn, an object made with `new GameObject`
+  or `CreatePrimitive`, and a parent the client has to register (Section 6.2) -- takes one of the
+  65,535 IDs of the run, and the ID is never reused after the object is destroyed. A game that
+  creates objects continuously should pool them.
 
 IDs are assigned two ways:
 
@@ -253,6 +257,23 @@ The counters are facts only the client can know:
   or refused when it was full (Section 8.4).
 
 ### 6.2 Lifecycle events
+
+**Objects without a prefab.** The library always holds one built-in template, `MoodyBlues.Empty`
+(Section 6.6): a bare, active node with an identity pose. The client records as spawns of it:
+`new GameObject` (all constructors; a constructor's components run `Awake` inside it, so it is
+bracketed like `Instantiate` and the object is announced before anything spawned in that `Awake`),
+`GameObject.CreatePrimitive` (recorded, but the primitive's mesh is not in the scene export, so the
+replay shows nothing), a copy of such an object (the copy and each descendant are separate empty
+spawns, each under its real parent), and **on-demand parents**: whenever a tracked object is spawned
+or reparented under a parent that has no ObjectID (made by code the hooks cannot see, an unrecorded
+prefab clone, a clone whose structure did not match), that parent and each untracked ancestor above
+it are first registered as empty spawns, topmost first, with their real pose, parent and active
+state. A spawn or reparent therefore always names its real parent and carries a local pose. Only
+when that is impossible (no library host, an `EditorOnly` ancestor, exhausted IDs) is the object
+sent at the scene root with its **world** pose, and its delta baseline stays its local pose. The
+start-of-recording snapshot registers the same parents, so a live recording and one started later
+describe the same scene. An empty spawn that gets a `RectTransform` keeps its ObjectID (the
+GameObject is remembered, the Transform is rebound).
 
 #### ShowObject -- id 25, 3 bytes  /  HideObject -- id 26, 3 bytes
 
@@ -418,14 +439,19 @@ The scene's prefab library (a `MoodyBluesPrefabLibrary` asset, referenced by the
 `MoodyBluesRuntimeManager`) lists the prefabs the scene can spawn, in a fixed order. The initial
 scene walk adds it as an inactive `PrefabInstanceLibrary` node, the last child of the first
 `MoodyBluesRuntimeManager` (in scene order) that is active in the hierarchy, with one subtree per
-prefab, in library order, the root named after the prefab. Every node takes an ObjectID like any
+prefab, in library order, the root named after the prefab. The **first** child is always the
+built-in empty template `MoodyBlues.Empty` (one active node, identity pose, no children, no
+components): it is not a library prefab, so it exists whenever there is a host, even with no
+library asset or an empty one, and it cannot be collected away. Every node takes an ObjectID like any
 other scene object, so each template receives a normal, permanent ID. Templates are never shown,
 moved, or otherwise referenced on the wire -- only as the `TemplateObjectID` inside
 `InstantiateObject`.
 
 The templates are **virtual** in the running game: nothing is instantiated. The client reserves
 the IDs and reads each template's structure (names, child counts, local poses, active states) from
-the prefab asset. A scene with no library has no template nodes.
+the prefab asset. A scene with no host has no library and no template nodes (so `new GameObject`
+is not recorded there). `ExportFormatVersion` is not bumped for the empty template: the walk itself
+changes, so every scene hash changes once.
 
 A decoder needs the templates (as geometry) from the scene export precisely so
 `InstantiateObject` can reference them. The editor-side export (Section 13.3) builds the same
@@ -684,8 +710,10 @@ by, in this order:
    in Section 10.1. Template IDs (Section 6.6) are not objects and are never deleted.
 2. `InstantiateObject` for every live spawn root, in ascending ObjectID order, each followed by
    its children's corrections as in Section 6.2 (children are created by their root's event and
-   never get one of their own). A spawn whose parent is a later spawn is created at the scene root
-   with its world transform, and reparented in step 3.
+   never get one of their own). Before this step, every untracked parent of a tracked object is
+   registered as an empty spawn (Section 6.2), so those events carry real parents. A spawn whose
+   parent is a later spawn is created at the scene root with its world transform, and reparented
+   in step 3.
 3. `ReparentObject` for those spawns, for spawn children whose parent is no longer their template
    parent, and for objects tracked at load whose parent has changed. Then `DeleteObject` for
    spawn children destroyed since they spawned.
@@ -875,8 +903,8 @@ effect to that object's descendants.
   implementation is also the correct one.
 
 Where a destroyed subtree's root is itself untracked (a spawned clone whose hierarchy did not
-match its template, Section 6.2, or an object created in a way the client cannot describe, with
-tracked objects under it), the client emits one `DeleteObject` for each **topmost tracked**
+match its template, Section 6.2, or an object created by code the hooks cannot see, with
+tracked objects under it -- normally registered as an empty spawn first, Section 6.2), the client emits one `DeleteObject` for each **topmost tracked**
 object in that subtree.
 
 **This requires the decoder to maintain a live hierarchy**, which is derivable from what it
@@ -1121,7 +1149,13 @@ Player without a baked value logs a warning and uses an empty string.
 the initial walk, so both sides agree on ordering without communicating it:
 
 1. UTF-8 of the active scene's name, then one `0x00`.
-2. For every ObjectID in walk order:
+2. For every ObjectID in walk order, **except UI**: an object with a `RectTransform`, or anywhere
+   under one, is skipped entirely (path, ID and pose). It is still walked, keeps its ObjectID and
+   counts for sibling indices, so UI placed before other objects still shifts their IDs. UI is left
+   out because its layout depends on the screen size and on when `CanvasScaler` and layout groups
+   run, which differs between the Editor and the running game's first `Awake`; a saved UI edit
+   still produces a new version through the content hash (the scene file is one of its
+   dependencies).
    a. UTF-8 of the object's **hierarchy path** -- `"Root[0]/Child[2]/Leaf[0]"`, each step's name
       followed by its sibling index, counted among the *walked* siblings only (skipped objects
       such as `EditorOnly` ones take no index, so Editor and Player agree) -- then one `0x00`.
@@ -1152,8 +1186,9 @@ ways:
 
 - **Export Scene on Build** (default on, per scene config). Before a Player build, the Editor opens
   each recorded scene in the build (after the prefab library of each has been brought up to date
-  from the scene's references), builds the prefab templates for real
-  (`MoodyBluesRuntimeManager.BuildTemplateLibrary`; the running game walks the prefab assets
+  from the scene's references), builds the prefab templates for real, the empty template first
+  (`MoodyBluesRuntimeManager.BuildTemplateLibrary`; the empty one is an inactive-by-parent leaf
+  node with its `objectId` and no mesh; the running game walks the prefab assets
   instead and reserves the same IDs), assigns IDs with the same walk, exports, deletes the
   templates and restores the scenes that were open. The export is saved under
   `Library/MoodyBlues/Exports/` and uploaded, with the upload key, if the backend lacks that

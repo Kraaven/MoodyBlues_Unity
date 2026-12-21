@@ -52,8 +52,9 @@ namespace MoodyBlues
         }
 
         /// <summary>
-        /// Creates the inactive <c>PrefabInstanceLibrary</c> under <paramref name="owner"/> with one
-        /// real template per prefab. Only the Editor's scene export calls this (the GLB needs real
+        /// Creates the inactive <c>PrefabInstanceLibrary</c> under <paramref name="owner"/>: the
+        /// built-in empty template first (<see cref="SceneWalk.EmptyTemplateName"/>), then one real
+        /// template per prefab. Only the Editor's scene export calls this (the GLB needs real
         /// objects); the running game walks the prefab assets instead, and the two forms have
         /// identical IDs, paths and poses (see SceneWalk).
         /// </summary>
@@ -62,6 +63,9 @@ namespace MoodyBlues
             var libraryRoot = new GameObject(LibraryRootName);
             libraryRoot.transform.SetParent(owner, worldPositionStays: false);
             libraryRoot.SetActive(false);
+
+            var empty = new GameObject(SceneWalk.EmptyTemplateName);
+            empty.transform.SetParent(libraryRoot.transform, worldPositionStays: false);
 
             foreach (GameObject prefab in prefabs)
             {

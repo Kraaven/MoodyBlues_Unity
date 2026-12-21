@@ -5,7 +5,8 @@
         "MoodyBlues",
         "MoodyBlues.EditorTools",
         "MoodyBlues.Tests.HookedGame",
-        "UnityEngine.TestRunner"
+        "UnityEngine.TestRunner",
+        "UnityEngine.UI"
     ],
     "includePlatforms": [],
     "excludePlatforms": [],

@@ -15,7 +15,7 @@ namespace MoodyBlues
     ///   the scene uses -- meshes, materials, textures, shaders, prefabs -- computed in the Editor
     ///   and baked into builds. It catches content edits that move nothing.
     /// - The <b>structural hash</b> (this class): the object set, the ID mapping, the hierarchy,
-    ///   and every transform, as the scene actually is at Start.
+    ///   and every transform, as the scene actually is at Start -- except UI (see below).
     ///
     /// Neither part needs a GLB export, so the hash is cheap enough to compute on every load.
     ///
@@ -25,9 +25,18 @@ namespace MoodyBlues
     /// afterwards are not part of the hash; the start-of-recording snapshot carries them.
     /// The prefab library is part of the walk (virtually at runtime, see SceneWalk).
     ///
+    /// UI is left out of the structural hash: every object with a RectTransform, and everything
+    /// under one (<see cref="SceneWalk.Node.IsUi"/>). Unity drives a screen-space Canvas's
+    /// RectTransform from the screen size, and CanvasScaler and layout groups run at different
+    /// moments in the editor and in the running game's first Awake, so the same scene would hash
+    /// differently in the two. UI objects are still walked and keep their ObjectIDs (so UI added
+    /// before other objects still shifts their IDs and changes the hash); only their path and pose
+    /// are not hashed. A saved UI edit still yields a new version through the content hash, which
+    /// includes the scene file itself.
+    ///
     /// Structural buffer layout:
     ///   [sceneName UTF8] [0x00]
-    ///   for each ObjectID (walk order):
+    ///   for each non-UI ObjectID (walk order):
     ///     [hierarchyPath UTF8] [0x00] [ObjectID 2B LE]   (sibling index counts walked siblings only)
     ///     [localPosition 3xfloat32 LE] [localRotation 4xfloat32 LE] [localScale 3xfloat32 LE]
     /// SHA-256 of the whole buffer, lowercase hex.
@@ -46,7 +55,9 @@ namespace MoodyBlues
 
         /// <summary>
         /// The structural hash of a walk (<see cref="SceneWalk"/>): ObjectID n is the n-th node. The
-        /// running game and the editor export both hash their walk with this.
+        /// running game and the editor export both hash their walk with this. UI nodes
+        /// (<see cref="SceneWalk.Node.IsUi"/>) are skipped entirely; the others keep their real
+        /// ObjectID (index + 1).
         /// </summary>
         public static string ComputeStructuralHash(string sceneName, IReadOnlyList<SceneWalk.Node> walk)
         {
@@ -57,6 +68,7 @@ namespace MoodyBlues
             for (int i = 0; i < walk.Count; i++)
             {
                 SceneWalk.Node node = walk[i];
+                if (node.IsUi) continue;
                 string step = node.Name + "[" + node.SiblingIndex + "]";
                 paths[i] = node.Parent < 0 ? step : paths[node.Parent] + "/" + step;
             }
@@ -64,6 +76,7 @@ namespace MoodyBlues
             int size = Encoding.UTF8.GetByteCount(sceneName) + 1;
             for (int i = 0; i < walk.Count; i++)
             {
+                if (walk[i].IsUi) continue;
                 size += Encoding.UTF8.GetByteCount(paths[i]) + 1; // path + \x00
                 size += 2;                                        // ObjectID
                 size += TransformByteCount;
@@ -77,6 +90,7 @@ namespace MoodyBlues
 
             for (int i = 0; i < walk.Count; i++)
             {
+                if (walk[i].IsUi) continue;
                 string path = paths[i];
                 if (path.Length > 0)
                 {

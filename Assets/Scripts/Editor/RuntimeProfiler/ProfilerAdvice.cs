@@ -9,6 +9,7 @@ namespace MoodyBlues.EditorTools.RuntimeProfiler
             if (key.StartsWith("created:clone:")) return "Clone of a scene object";
             if (key.StartsWith("created:untracked:")) return "Object created without the hooks";
             if (key.StartsWith("created:extra:")) return "Untracked object in another scene";
+            if (key.StartsWith("created:primitive")) return "Primitive is invisible in the replay";
             if (key.StartsWith("created:")) return "Object created in an unsupported way";
             if (key.StartsWith("tracking:structure:")) return "Spawn changed shape while being created";
             if (key.StartsWith("tracking:ids")) return "ObjectID space exhausted";
@@ -16,6 +17,7 @@ namespace MoodyBlues.EditorTools.RuntimeProfiler
             if (key.StartsWith("tracking:promotion")) return "Delta range too tight";
             if (key.StartsWith("tracking:resync")) return "Events dropped, resynced";
             if (key.StartsWith("parent:untracked")) return "Parent is not tracked";
+            if (key.StartsWith("parent:inferred")) return "Parent registered as an empty object";
             if (key.StartsWith("destroyed:scheduled")) return "Delayed destroy ran";
             if (key.StartsWith("destroyed:unhooked")) return "Destroyed without the hooks";
             if (key.StartsWith("destroyed:poll")) return "Destroyed without the hooks";
@@ -38,11 +40,13 @@ namespace MoodyBlues.EditorTools.RuntimeProfiler
             if (key.StartsWith("created:clone:"))
                 return "Spawn a library prefab instead of cloning a scene object, or keep the object in the library so its clones can be described.";
             if (key.StartsWith("created:untracked:"))
-                return "Create it through the hooked API: Instantiate of a library prefab from a script in an assembly that references MoodyBlues. If the code lives in an assembly listed under Setup, add a reference to MoodyBlues to it. Objects built with new GameObject or CreatePrimitive are never recorded.";
+                return "Create it through the hooked API: Instantiate of a library prefab from a script in an assembly that references MoodyBlues. If the code lives in an assembly listed under Setup, add a reference to MoodyBlues to it. new GameObject and CreatePrimitive are recorded as empty objects when made through the hooks.";
             if (key.StartsWith("created:extra:"))
                 return "Nothing to fix: only the scene with the recorder is recorded. Move the object into that scene if it should appear in the replay.";
+            if (key.StartsWith("created:primitive"))
+                return "Nothing is lost for movement. To see the shape in the replay, spawn a library prefab with that mesh instead of CreatePrimitive.";
             if (key.StartsWith("created:"))
-                return "Use a library prefab instead (new GameObject, CreatePrimitive and similar cannot be described to the replay).";
+                return "Add a MoodyBluesRuntimeManager to the scene: new GameObject and CreatePrimitive are recorded as empty objects once the scene has one. InstantiateGameObjects cannot be recorded; use a library prefab.";
             if (key.StartsWith("tracking:structure:"))
                 return "Do not add or remove children of a clone in Awake/OnEnable; put them in the prefab, or spawn them as separate library prefabs.";
             if (key.StartsWith("tracking:ids"))
@@ -51,8 +55,10 @@ namespace MoodyBlues.EditorTools.RuntimeProfiler
                 return "Raise positionRange / scaleMax on the MoodyBluesClientConfig, or keep the object inside the configured range.";
             if (key.StartsWith("tracking:promotion"))
                 return "Widen the delta ranges on the MoodyBluesClientConfig to save bytes. Correctness is not affected.";
+            if (key.StartsWith("parent:inferred"))
+                return "Nothing to fix for placement. To record the object's mesh or components, make it a library prefab and spawn that.";
             if (key.StartsWith("parent:untracked"))
-                return "Parent it under a tracked object, or leave it at the scene root.";
+                return "The parent is EditorOnly, or the recording ran out of ObjectIDs (65,535 per run, never reused: pool objects instead of creating new ones).";
             if (key.StartsWith("destroyed:") || key.StartsWith("parent:poll") || key.StartsWith("active:poll"))
                 return "Make the change through the hooked API: call Destroy / SetParent / SetActive from an assembly that references MoodyBlues. Likely sources: an Inspector UnityEvent, an Animation or Timeline signal, or a package assembly (see Setup).";
             if (key.StartsWith("replaced:"))

@@ -10,34 +10,54 @@ namespace MoodyBlues
 {
     public static partial class MoodyBluesObjects
     {
-        // GameObjects made from nothing cannot be replayed (no source prefab to describe them), so they are
-        // only reported for the editor audit.
+        // A GameObject made from nothing is recorded as a spawn of the scene's built-in empty
+        // template: the recorder has no prefab to describe it, but it still has a place in the
+        // hierarchy and a pose. The constructor is bracketed like Instantiate because the components
+        // passed to it run Awake inside it, and anything they spawn must be registered after it.
         [UnityHook(typeof(GameObject), HookKind.Constructor)]
         public static GameObject NewGameObject()
         {
             Hit("GameObject..ctor()");
-            return Created(new GameObject(), "new GameObject");
+            BeginSpawn();
+            GameObject go = null;
+            try { go = new GameObject(); }
+            finally { EndCreate(go, ObjectEvents.NewGameObjectCreation); }
+            return go;
         }
 
         [UnityHook(typeof(GameObject), HookKind.Constructor)]
         public static GameObject NewGameObject(string name)
         {
             Hit("GameObject..ctor(String)");
-            return Created(new GameObject(name), "new GameObject");
+            BeginSpawn();
+            GameObject go = null;
+            try { go = new GameObject(name); }
+            finally { EndCreate(go, ObjectEvents.NewGameObjectCreation); }
+            return go;
         }
 
         [UnityHook(typeof(GameObject), HookKind.Constructor)]
         public static GameObject NewGameObject(string name, params Type[] components)
         {
             Hit("GameObject..ctor(String,Type[])");
-            return Created(new GameObject(name, components), "new GameObject");
+            BeginSpawn();
+            GameObject go = null;
+            try { go = new GameObject(name, components); }
+            finally { EndCreate(go, ObjectEvents.NewGameObjectCreation); }
+            return go;
         }
 
+        // Recorded as an empty object: the primitive's mesh and collider are not part of the scene
+        // export, so the replay shows nothing at its place (an editor audit note says so).
         [UnityHook(typeof(GameObject))]
         public static GameObject CreatePrimitive(PrimitiveType type)
         {
             Hit("GameObject.CreatePrimitive(PrimitiveType)");
-            return Created(GameObject.CreatePrimitive(type), "GameObject.CreatePrimitive");
+            BeginSpawn();
+            GameObject go = null;
+            try { go = GameObject.CreatePrimitive(type); }
+            finally { EndCreate(go, ObjectEvents.PrimitiveCreation); }
+            return go;
         }
 
         [UnityHook(typeof(GameObject))]

@@ -52,7 +52,7 @@ Geometry is sent once, out of band. The stream carries only small transform delt
 - **Detection.** The scene hash changes whenever the scene's content or layout does. It combines
   a content hash (Unity's dependency hashes of every asset the scene uses, scripts excluded) with
   a structural hash (hierarchy paths, IDs and local transforms of the scene as saved, sampled in
-  that first `Awake`). Neither needs an export, and the build bakes the content half into each scene. A new hash means a new revision is uploaded from the Editor, and old sessions keep replaying against
+  that first `Awake`; UI objects, i.e. with a RectTransform or under one, are not hashed, since their layout depends on screen size, and UI edits are caught by the content hash). Neither needs an export, and the build bakes the content half into each scene. A new hash means a new revision is uploaded from the Editor, and old sessions keep replaying against
   the revision they were recorded in.
 
 IDs are positional and never reused within a session. A recording belongs to one scene revision
@@ -185,7 +185,8 @@ Unity call and nothing more.
 | `Object.Destroy`, `DestroyImmediate`, `DestroyObject` | the destroyed GameObject (`DeleteObject` for the topmost tracked objects; the backend deletes their subtrees) |
 | `GameObject.SetActive`, `SetGameObjectsActive` | each object whose `activeSelf` really changed (`ShowObject` / `HideObject`, plus an absolute transform if it moved while hidden) |
 | `Transform.SetParent` (2 overloads), `parent =`, `DetachChildren` | each transform whose parent really changed (`ReparentObject` with the new local transform) |
-| `new GameObject` (3 overloads), `GameObject.CreatePrimitive`, `GameObject.InstantiateGameObjects` | nothing recorded; reported to the Runtime Profiler only (Section 4.4) |
+| `new GameObject` (3 overloads), `GameObject.CreatePrimitive` | a spawn of the library's built-in empty template: position, hierarchy and visibility are recorded, components and meshes are not (a primitive is invisible in the replay; the Runtime Profiler notes it). Needs a `MoodyBluesRuntimeManager` in the scene |
+| `GameObject.InstantiateGameObjects` | nothing recorded; reported to the Runtime Profiler only (Section 4.4) |
 | `TransformHandle.SetParent`, `parent =`, `DetachChildren` | nothing: the call is forwarded to Unity unchanged, so the parent change is neither recorded nor reported (the Runtime Profiler's parent poll can catch it) |
 
 Method group conversions (`Action<bool> a = go.SetActive;`) are rewritten too.
@@ -292,7 +293,8 @@ recorder believes:
 
 - **Hierarchy.** New objects the recorder does not know, tracked objects destroyed or reparented
   behind the hooks, and Transforms replaced by a RectTransform (adding a UI component does this:
-  the replay then deletes the object and everything under it).
+  the replay then deletes the object and everything under it, except for objects made with
+  `new GameObject`, which keep their ID).
 - **Active state.** Each tracked object's `activeSelf` against the last state the hooks reported.
 - **Movement.** Each tracked object's real pose against the recorder's baseline (the pose the
   receiver holds), out-of-range values, and untracked renderers that move.
@@ -411,7 +413,7 @@ what the Editor exports. Scripts that randomise positions or spawn and destroy o
 or `Start` do not change it, and their changes reach the recording through the snapshot. A script
 with an even earlier execution order than the session manager (`-32000`) can still change the scene
 before it is hashed; then the handshake reports `sceneMissing` and the replay waits. The hash
-covers hierarchy paths, IDs and local transforms, not active state. A path step is the name plus
+covers hierarchy paths, IDs and local transforms of non-UI objects, not active state. A path step is the name plus
 the object's index among its *walked* siblings: `EditorOnly` objects, which a Player strips, are
 not counted.
 
@@ -536,13 +538,21 @@ the scene is torn down), and forwards pickups, drops, throws, doors, switches an
 - **Hooked assemblies only.** The post-processor rewrites only assemblies that reference
   MoodyBlues (or Assembly-CSharp). Object calls made by Unity packages or plugins are not hooked
   and are not recorded.
-- **Objects made from nothing.** `new GameObject`, `GameObject.CreatePrimitive` and clones of
-  ordinary scene objects (not library prefabs) are not recorded, so they are missing from the
-  replay. The Runtime Profiler lists them.
-- **Untracked parents.** Spawning or reparenting under an object that is not tracked replays at
+- **Objects made from nothing.** `new GameObject` and `GameObject.CreatePrimitive` are recorded as
+  empty objects: they move and carry children, but their components and meshes are not part of the
+  scene export, so a primitive is invisible in the replay. `InstantiateGameObjects` and clones of
+  ordinary scene objects (not library prefabs) are not recorded; the Runtime Profiler lists them.
+  A scene without a `MoodyBluesRuntimeManager` has no empty template, so none of this applies.
+- **Every created object uses an ObjectID.** A run has 65,535 IDs, and an ID is never reused, even
+  after the object is destroyed. Pool objects that are created and destroyed continuously.
+- **Untracked parents.** Spawning or reparenting a tracked object under an object the recorder
+  does not know (made by an unhooked assembly, an unrecorded prefab clone) registers that parent,
+  and its untracked ancestors, as empty objects first, so the replay keeps the real hierarchy
+  and the object follows its parent. Only an `EditorOnly` parent, or running out of IDs, puts it at
   the scene root.
-- **Replaced Transforms.** An object whose Transform is replaced by a RectTransform (adding a UI
-  component) is lost: the replay deletes it and everything under it.
+- **Replaced Transforms.** An object made with `new GameObject` survives getting a RectTransform
+  (adding a UI component). Scene objects and prefab clones do not: the replay deletes them and
+  everything under them.
 - **Refused destroys.** `Destroy` is recorded just before Unity runs it, so a destroy Unity then
   refuses still shows as deleted in the replay.
 - **`TransformHandle` parenting** is not recorded.

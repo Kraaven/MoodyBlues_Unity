@@ -24,16 +24,22 @@ namespace MoodyBlues
         private readonly Dictionary<ushort, int> _spawnDescendants = new();
         private readonly HashSet<ushort> _spawnParts = new();
 
+        // The built-in empty template (Spec.md Section 5); null when the scene has no library host.
+        private PrefabTemplate _emptyTemplate;
+
+        /// <summary>The built-in empty template, or null in a scene without a library host.</summary>
+        internal PrefabTemplate EmptyTemplate => _emptyTemplate;
+
         private void BuildTemplates(List<SceneWalk.Node> walk, IReadOnlyList<GameObject> prefabs)
         {
             _templatesByPrefab.Clear();
-            if (prefabs == null) return;
+            _emptyTemplate = null;
 
             int i = 0;
             while (i < walk.Count)
             {
                 int template = walk[i].Template;
-                if (template < 0)
+                if (template == -1)
                 {
                     i++;
                     continue;
@@ -48,6 +54,12 @@ namespace MoodyBlues
                 {
                     nodes[n] = walk[start + n];
                     nodes[n].Parent = n == 0 ? -1 : nodes[n].Parent - start;
+                }
+
+                if (template == SceneWalk.EmptyTemplate)
+                {
+                    _emptyTemplate = new PrefabTemplate(null, (ushort)(start + 1), nodes);
+                    continue;
                 }
 
                 GameObject prefab = prefabs[template];
@@ -85,8 +97,77 @@ namespace MoodyBlues
             for (int i = 1; i < registered; i++) _spawnParts.Add((ushort)(rootId + i));
         }
 
+        // ---- Empty spawns ---------------------------------------------------------------------
+        //
+        // Objects spawned from the built-in empty template: new GameObject, and the parents the
+        // recorder invents (ObjectEvents.TrackParent). Components can be added to them later, and
+        // adding a RectTransform REPLACES the Transform, which kills the one the recorder holds. The
+        // GameObject survives, so it is remembered here and the new Transform takes over the
+        // ObjectID instead of the object being deleted in the replay.
+
+        // GameObject -> ObjectID, and back.
+        private readonly Dictionary<GameObject, ushort> _emptyOwners = new();
+        private readonly Dictionary<ushort, GameObject> _emptyOwnerById = new();
+
+        /// <summary>
+        /// Gives <paramref name="t"/> an ObjectID as a spawn of the empty template. Returns 0 if
+        /// the scene has no empty template or the ID space is exhausted. Emits nothing.
+        /// </summary>
+        internal ushort RegisterEmptySpawn(Transform t)
+        {
+            if (_emptyTemplate == null || t == null) return 0;
+
+            ushort id = RegisterTransform(t);
+            if (id == 0) return 0;
+
+            RecordSpawn(id, _emptyTemplate, 1);
+            GameObject go = t.gameObject;
+            _emptyOwners[go] = id;
+            _emptyOwnerById[id] = go;
+            return id;
+        }
+
+        /// <summary>True for an empty spawn whose GameObject still lives (its Transform may have been replaced).</summary>
+        internal bool IsEmptyOwnerAlive(ushort id) => _emptyOwnerById.TryGetValue(id, out GameObject go) && go != null;
+
+        /// <summary>
+        /// If the Transform of an empty spawn was replaced, points the ObjectID at the GameObject's
+        /// current Transform, keeping its place in the capture set and its delta baseline. True if
+        /// the ID now has a live Transform. Only called from the capture tick and the snapshot,
+        /// never while the tracked set is being enumerated.
+        /// </summary>
+        private bool TryRebindEmpty(ushort id)
+        {
+            if (!_emptyOwnerById.TryGetValue(id, out GameObject go) || go == null) return false;
+            if (!_transformById.TryGetValue(id, out Transform old)) return false;
+            if (old != null) return true;
+
+            Transform now = go.transform;
+            if (_idByTransform.ContainsKey(now)) return false;
+
+            _idByTransform.Remove(old);
+            _idByTransform[now] = id;
+            _transformById[id] = now;
+
+            if (_indexById.TryGetValue(id, out int index))
+            {
+                _transforms[index] = now;
+                return true;
+            }
+
+            for (int i = 0; i < _pendingRegistrations.Count; i++)
+            {
+                if (_pendingRegistrations[i].ObjectId != id) continue;
+                _pendingRegistrations[i] = new PendingRegistration(id, now, _pendingRegistrations[i].Seed);
+                break;
+            }
+            return true;
+        }
+
         private void ForgetSpawn(ushort id)
         {
+            if (_emptyOwnerById.Remove(id, out GameObject owner)) _emptyOwners.Remove(owner);
+
             _spawnTemplates.Remove(id);
             _spawnDescendants.Remove(id);
             _spawnParts.Remove(id);
@@ -95,6 +176,9 @@ namespace MoodyBlues
         private void ClearSpawnRegistry()
         {
             _templatesByPrefab.Clear();
+            _emptyTemplate = null;
+            _emptyOwners.Clear();
+            _emptyOwnerById.Clear();
             _spawnTemplates.Clear();
             _spawnDescendants.Clear();
             _spawnParts.Clear();

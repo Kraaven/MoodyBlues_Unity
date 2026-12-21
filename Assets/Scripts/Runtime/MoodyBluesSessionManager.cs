@@ -469,8 +469,13 @@ namespace MoodyBlues
             // later insertion standing.
             if (_pendingRegistrations.Count > 0)
             {
-                foreach (PendingRegistration pending in _pendingRegistrations)
+                for (int p = 0; p < _pendingRegistrations.Count; p++)
                 {
+                    PendingRegistration pending = _pendingRegistrations[p];
+
+                    // An empty spawn that got a RectTransform before its first tick keeps its ID.
+                    if (pending.Target == null && TryRebindEmpty(pending.ObjectId)) pending = _pendingRegistrations[p];
+
                     if (pending.Target == null)
                     {
                         // Spawned and then destroyed with a raw Destroy before the first tick: it
@@ -562,11 +567,22 @@ namespace MoodyBlues
                 }
 
                 ushort deadId = _objectIds[i];
+
+                // Not dead: an empty spawn whose Transform was replaced (a RectTransform was added).
+                if (TryRebindEmpty(deadId))
+                {
+                    i++;
+                    continue;
+                }
+
                 AuditDestroyedWithoutHook(deadId, t);
 
                 EmitDelete(deadId);
 
-                ForgetObject(deadId, t);
+                // The wrapper the lookups were filed under. TransformAccessArray hands back a real
+                // null for a destroyed transform, which would leave its _idByTransform entry behind.
+                _transformById.TryGetValue(deadId, out Transform filed);
+                ForgetObject(deadId, filed);
                 RemoveFromCaptureSet(deadId);
 
                 // Do NOT advance: RemoveAtSwapBack moved the last element into slot i.
@@ -834,7 +850,16 @@ namespace MoodyBlues
             return false;
         }
 
-        public bool TryGetIdForTransform(Transform t, out ushort id) => _idByTransform.TryGetValue(t, out id);
+        public bool TryGetIdForTransform(Transform t, out ushort id)
+        {
+            if (_idByTransform.TryGetValue(t, out id)) return true;
+
+            // An empty spawn whose Transform was just replaced keeps its ID until the next tick rebinds it.
+            return _emptyOwners.Count > 0 && t != null && _emptyOwners.TryGetValue(t.gameObject, out id);
+        }
+
+        /// <summary>Number of Transform -> ObjectID entries. Equals the tracked count unless a dead key was left behind.</summary>
+        internal int IdentityLookupCount => _idByTransform.Count;
 
         /// <summary>
         /// Immediately checks whether id's current transform differs from LastSent*, and if so sends
@@ -926,15 +951,29 @@ namespace MoodyBlues
             if (DataStreamer == null) return;
             if (!_transformById.TryGetValue(id, out Transform t) || t == null) return;
 
-            TransformEncodeResult encoded = DataStreamer.EnqueueReparentObject(
-                id, newParentObjectId, t.localPosition, t.localRotation, t.localScale);
-
             _sessionReparented.Add(id);
-            AccumulateEncodeDiagnostics(encoded, id);
 
             // Re-baseline, or the first delta after the reparent would be measured against the
             // old parent's space.
-            SetBaseline(id, TrackedState.From(encoded));
+            SetBaseline(id, WriteReparent(DataStreamer, id, t, newParentObjectId, stampTime: true));
+        }
+
+        /// <summary>
+        /// Writes a ReparentObject and returns the delta baseline for the object. Under a parent
+        /// that is not tracked (parent 0 while the transform has a real parent: only when
+        /// ObjectEvents.TrackParent had to give up) the receiver puts it at the scene root, so the
+        /// pose sent is the world pose; the baseline stays the local pose, because that is what the
+        /// capture tick samples, and seeding the world pose would make the next tick send a jump.
+        /// </summary>
+        private TrackedState WriteReparent(MoodyBluesStreamer streamer, ushort id, Transform t, ushort parentId, bool stampTime)
+        {
+            bool world = parentId == 0 && t.parent != null;
+            TransformEncodeResult encoded = world
+                ? streamer.EnqueueReparentObject(id, 0, t.position, t.rotation, t.lossyScale, stampTime)
+                : streamer.EnqueueReparentObject(id, parentId, t.localPosition, t.localRotation, t.localScale, stampTime);
+
+            AccumulateEncodeDiagnostics(encoded, id);
+            return world ? TrackedState.FromTransform(t) : TrackedState.From(encoded);
         }
 
         /// <summary>
@@ -942,10 +981,14 @@ namespace MoodyBlues
         /// receiver decoded as its baseline, so the first delta is measured from what it holds and
         /// not from the true float, and counts a position/scale outside the configured range.
         /// </summary>
-        internal void OnSpawnEncoded(ushort rootId, in TransformEncodeResult encoded)
+        internal void OnSpawnEncoded(ushort rootId, in TransformEncodeResult encoded, bool worldPose = false)
         {
             AccumulateEncodeDiagnostics(encoded, rootId);
-            SetBaseline(rootId, TrackedState.From(encoded));
+
+            // A world pose was sent for an object the receiver holds at the scene root: the baseline
+            // stays the local pose the capture tick samples (see WriteReparent).
+            bool local = worldPose && _transformById.TryGetValue(rootId, out Transform t) && t != null;
+            SetBaseline(rootId, local ? TrackedState.FromTransform(_transformById[rootId]) : TrackedState.From(encoded));
         }
 
         // ---- Shutdown -------------------------------------------------------------------------

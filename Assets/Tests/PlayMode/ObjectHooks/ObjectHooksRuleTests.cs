@@ -350,7 +350,7 @@ namespace MoodyBlues.Tests.ObjectHooks
         // ---------------------------------------------------------------- Audited only
 
         [Test]
-        public void ConstructionIsAuditedNotRecorded()
+        public void ConstructionIsBracketedAsASpawnAndInstantiateGameObjectsIsAuditedOnly()
         {
             GameObject prefab = Keep(new GameObject("prefab"));
             using (var log = new HookLog())
@@ -359,8 +359,8 @@ namespace MoodyBlues.Tests.ObjectHooks
                 GameObject b = Keep(new GameObject("b"));
                 GameObject c = Keep(new GameObject("c", typeof(Light)));
                 GameObject d = Keep(GameObject.CreatePrimitive(PrimitiveType.Cube));
-                Assert.AreEqual(Enumerable.Repeat("@CreatedUnsupported", 4), log.Notes);
-                CollectionAssert.AreEqual(new Object[] { a, b, c, d }, log.Events.Where(e => !e.IsHit).Select(e => e.First).ToArray());
+                Assert.AreEqual(Enumerable.Repeat(new[] { "@BeginSpawn", "@EndCreate" }, 4).SelectMany(n => n), log.Notes);
+                CollectionAssert.AreEqual(new Object[] { a, b, c, d }, log.Events.Where(e => e.Kind == "@EndCreate").Select(e => e.First).ToArray());
 
                 log.Clear();
                 var ids = new NativeArray<EntityId>(2, Allocator.Temp);
