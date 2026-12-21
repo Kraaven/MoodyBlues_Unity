@@ -1,9 +1,10 @@
+<img src="https://kraaven.github.io/MoodyBlues_Package/favicon.svg" alt="MoodyBlues" width="72">
+
 # MoodyBlues Unity project
 
-The development project for the MoodyBlues Unity package: two sample scenes and the tests. To use MoodyBlues in your own game, install the package instead: [MoodyBlues_Package](https://github.com/Kraaven/MoodyBlues_Package).
+[Live site](https://moodyblues.kraaven.net) · [Documentation](https://kraaven.github.io/MoodyBlues_Package/) · [Unity package](https://github.com/Kraaven/MoodyBlues_Package)
 
-- Documentation: https://kraaven.github.io/MoodyBlues_Package/
-- Dashboard: https://moodyblues.kraaven.net
+The development project for the MoodyBlues Unity package: two sample scenes and the tests. To use MoodyBlues in your own game, install the package instead: [MoodyBlues_Package](https://github.com/Kraaven/MoodyBlues_Package).
 
 ## Open it
 
