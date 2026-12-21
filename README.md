@@ -33,7 +33,7 @@ In a clone made without it, run `git submodule update --init`. The art needs Git
 
 ## Changing the package
 
-Commit inside `Packages/com.kraaven.moodyblues` and push it first, then commit the new submodule version here. If you change the wire format, update `Documentation~/src/content/docs/reference/wire-protocol.md` in the package in the same change, and the backend with it.
+Commit inside `Packages/com.kraaven.moodyblues` and push it first, then commit the new submodule version here. If you change the wire format, update `Docs/wire-protocol.md` here and the public `protocol.mdx` and `encoding.mdx` pages in the package's `Documentation~/src/content/docs/reference/` in the same change, and the backend with it.
 
 ## License
 
