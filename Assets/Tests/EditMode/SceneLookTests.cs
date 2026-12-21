@@ -4,7 +4,7 @@ using UnityEngine.Rendering;
 
 namespace MoodyBlues.Tests
 {
-    /// <summary>Pins down the scene-export lighting conversions the viewer relies on (Spec.md Section 13.3).</summary>
+    /// <summary>Pins down the scene-export lighting conversions the viewer relies on (wire-protocol.md Section 13.3).</summary>
     public class SceneLookTests
     {
         // ---- Lightmap scaleOffset ---------------------------------------------------------------

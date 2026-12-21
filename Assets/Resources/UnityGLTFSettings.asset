@@ -222,6 +222,7 @@ MonoBehaviour:
   - {fileID: 1584723520083063222}
   - {fileID: 6600335642639214358}
   - {fileID: 1546164126026546500}
+  - {fileID: 8416622704164402469}
   exportNames: 1
   exportFullPath: 0
   EditorExportTransformMode: 0
@@ -461,3 +462,16 @@ MonoBehaviour:
   m_EditorClassIdentifier: UnityGLTF.Interactivity.VisualScripting.ExportPlugin::UnityGLTF.Interactivity.VisualScripting.VisualScriptingExportPlugin
   enabled: 0
   cleanUpAndOptimizeExportedGraph: 1
+--- !u!114 &8416622704164402469
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 515e05cd7ad018f46a477ffec34646f0, type: 3}
+  m_Name: GlbV3Export
+  m_EditorClassIdentifier: UnityGLTFScripts::UnityGLTF.Plugins.GlbV3Export
+  enabled: 0

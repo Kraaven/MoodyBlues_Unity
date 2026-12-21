@@ -3,13 +3,14 @@
   <Project Path="MoodyBlues.Tests.PlayMode.csproj" />
   <Project Path="MoodyBlues.Samples.csproj" />
   <Project Path="MoodyBlues.Tests.HookedGame.csproj" />
-  <Project Path="MoodyBlues.EditorTools.csproj" />
   <Project Path="MoodyBlues.csproj" />
-  <Project Path="Unity.MoodyBlues.CodeGen.csproj" />
   <Project Path="MoodyBlues.Tests.ObjectHooks.Fixtures.csproj" />
+  <Project Path="Unity.MoodyBlues.CodeGen.csproj" />
   <Project Path="MoodyBlues.Tests.ObjectHooks.Fixtures.AssemblyIgnored.csproj" />
+  <Project Path="MoodyBlues.EditorCore.csproj" />
   <Project Path="MoodyBlues.Playground.csproj" />
   <Project Path="MoodyBlues.Tests.Fixtures.csproj" />
+  <Project Path="MoodyBlues.EditorTools.csproj" />
   <Project Path="MoodyBlues.Tests.ObjectHooks.csproj" />
   <Project Path="MoodyBlues.Tests.ObjectHooks.Fixtures.EditorOnly.csproj" />
   <Project Path="MoodyBlues.Tests.ObjectHooks.EditMode.csproj" />

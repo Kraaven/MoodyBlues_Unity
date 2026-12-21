@@ -1,0 +1,3 @@
+[submodule "Packages/com.kraaven.moodyblues"]
+	path = Packages/com.kraaven.moodyblues
+	url = https://github.com/Kraaven/MoodyBlues_Package.git

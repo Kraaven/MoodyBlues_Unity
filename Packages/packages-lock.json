@@ -1,5 +1,19 @@
 {
   "dependencies": {
+    "com.kraaven.moodyblues": {
+      "version": "file:com.kraaven.moodyblues",
+      "depth": 0,
+      "source": "embedded",
+      "dependencies": {
+        "com.unity.burst": "2.0.0",
+        "com.unity.collections": "6.6.0",
+        "com.unity.nuget.mono-cecil": "1.11.6",
+        "com.unity.nuget.newtonsoft-json": "3.2.1",
+        "com.unity.modules.jsonserialize": "1.0.0",
+        "com.unity.modules.uielements": "1.0.0",
+        "com.unity.modules.unitywebrequest": "1.0.0"
+      }
+    },
     "com.unity.ai.navigation": {
       "version": "2.0.16",
       "depth": 0,
@@ -254,7 +268,7 @@
       "url": "https://packages.unity.com"
     },
     "org.khronos.unitygltf": {
-      "version": "https://github.com/KhronosGroup/UnityGLTF.git",
+      "version": "https://github.com/KhronosGroup/UnityGLTF.git#release/2.25.1",
       "depth": 0,
       "source": "git",
       "dependencies": {
@@ -264,9 +278,10 @@
         "com.unity.modules.particlesystem": "1.0.0",
         "com.unity.shadergraph": "10.0.0",
         "com.unity.mathematics": "1.0.0",
-        "com.unity.collections": "1.0.0"
+        "com.unity.collections": "1.0.0",
+        "com.unity.ugui": "1.0.0"
       },
-      "hash": "ce6a5dce952d84cfd47c81755e7e1b0bc69fefe5"
+      "hash": "83f59f16035fc4c45343b16ca65088573a12f671"
     },
     "com.unity.modules.accessibility": {
       "version": "1.0.0",

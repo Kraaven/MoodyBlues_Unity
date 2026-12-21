@@ -18,7 +18,7 @@
     "com.unity.toolchain.linux-x86_64-linux": "1.1.1",
     "com.unity.ugui": "2.6.0",
     "com.unity.visualscripting": "1.9.13",
-    "org.khronos.unitygltf": "https://github.com/KhronosGroup/UnityGLTF.git",
+    "org.khronos.unitygltf": "https://github.com/KhronosGroup/UnityGLTF.git#release/2.25.1",
     "com.unity.modules.accessibility": "1.0.0",
     "com.unity.modules.adaptiveperformance": "1.0.0",
     "com.unity.modules.ai": "1.0.0",

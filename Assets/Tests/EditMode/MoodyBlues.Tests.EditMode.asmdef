@@ -4,6 +4,7 @@
     "references": [
         "MoodyBlues",
         "MoodyBlues.EditorTools",
+        "MoodyBlues.EditorCore",
         "MoodyBlues.Tests.Fixtures",
         "UnityEngine.TestRunner",
         "UnityEditor.TestRunner"
