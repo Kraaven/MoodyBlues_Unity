@@ -127,7 +127,15 @@ namespace MoodyBlues.Tests.PlayMode
                 while (socket.State == WebSocketState.Open || socket.State == WebSocketState.CloseSent)
                 {
                     WebSocketReceiveResult result = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), _cts.Token);
-                    if (result.MessageType == WebSocketMessageType.Close) break;
+                    if (result.MessageType == WebSocketMessageType.Close)
+                    {
+                        // Answer the client's close, so its CloseAsync completes.
+                        if (socket.State == WebSocketState.CloseReceived)
+                        {
+                            await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", _cts.Token);
+                        }
+                        break;
+                    }
                     message.Write(buffer, 0, result.Count);
                     if (!result.EndOfMessage) continue;
                     lock (_lock) _messages[index].Add(message.ToArray());

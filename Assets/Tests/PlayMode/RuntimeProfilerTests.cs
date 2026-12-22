@@ -590,6 +590,43 @@ namespace MoodyBlues.Tests.PlayMode
         }
 
         [UnityTest]
+        public IEnumerator DeltaPromotion_IsAnAuditEntry_NotAConsoleWarning()
+        {
+            yield return Boot();
+            yield return Frames(2);
+
+            var console = new List<string>();
+            Application.LogCallback onLog = (message, _, _) => console.Add(message);
+            Application.logMessageReceived += onLog;
+            try
+            {
+                Find("Victim").transform.localPosition += new Vector3(20f, 0f, 0f); // far past the delta range
+                TickAndPoll();
+            }
+            finally
+            {
+                Application.logMessageReceived -= onLog;
+            }
+
+            Finding f = _found.Single(x => x.Key == "tracking:promotion");
+            StringAssert.Contains("Correctness is preserved", f.Message);
+            Assert.IsFalse(console.Any(m => m.Contains("moved further")), string.Join("\n", console));
+        }
+
+        [UnityTest]
+        public IEnumerator ConnectionEntries_ArriveWithoutABoundSession()
+        {
+            yield return Boot();
+            _auditor.Unbind(); // the recorder is gone, the stop is still finishing
+
+            MoodyBluesAudit.Report(AuditCategory.Connection, AuditSeverity.Info, "connection:closed", "closed");
+
+            Finding f = _found.Single(x => x.Category == ProfilerCategory.Connection);
+            Assert.AreEqual(AuditSeverity.Info, f.Severity);
+            Assert.AreEqual("Streaming stopped", f.Title);
+        }
+
+        [UnityTest]
         public IEnumerator SteadyStatePolling_DoesNotAllocate()
         {
             yield return Boot();

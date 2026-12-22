@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Net.WebSockets;
 using NUnit.Framework;
 using UnityEngine;
@@ -16,10 +17,19 @@ namespace MoodyBlues.Tests.PlayMode
     {
         private LoopbackServer _server;
         private MoodyBluesStreamer _streamer;
+        private readonly List<string> _audit = new List<string>();
+        private readonly List<string> _console = new List<string>();
+        private bool _auditWasEnabled;
 
         [SetUp]
         public void SetUp()
         {
+            _audit.Clear();
+            _console.Clear();
+            _auditWasEnabled = MoodyBluesAudit.Enabled;
+            MoodyBluesAudit.Enabled = true;
+            MoodyBluesAudit.Reported += OnAudit;
+            Application.logMessageReceived += OnLog;
             _server = new LoopbackServer();
             _streamer = new MoodyBluesStreamer(_server.Uri, "token", 40f);
         }
@@ -29,7 +39,22 @@ namespace MoodyBlues.Tests.PlayMode
         {
             _streamer?.Dispose();
             _server?.Dispose();
+            MoodyBluesAudit.Reported -= OnAudit;
+            MoodyBluesAudit.Enabled = _auditWasEnabled;
+            Application.logMessageReceived -= OnLog;
         }
+
+        private void OnAudit(AuditEntry e)
+        {
+            if (e.Category == AuditCategory.Connection) _audit.Add(e.Key);
+        }
+
+        private void OnLog(string message, string stackTrace, LogType type) => _console.Add(message);
+
+        private int Count(string key) => _audit.FindAll(k => k == key).Count;
+
+        private void AssertNoRoutineConsoleLines() =>
+            Assert.IsFalse(_console.Exists(m => m.Contains("connected to") || m.Contains("server closed")), string.Join("\n", _console));
 
         private static IEnumerator WaitFor(Func<bool> condition, float seconds = 10f)
         {
@@ -152,6 +177,51 @@ namespace MoodyBlues.Tests.PlayMode
             yield return WaitFor(() => _streamer.IsConnected);
             Assert.IsTrue(_streamer.ConsumeResyncRequest());
             maintenance.Abort();
+        }
+
+        [UnityTest]
+        public IEnumerator ConnectAndStop_IsOneOpenAndOneClosedEntry_AndNothingInTheConsole()
+        {
+            yield return Connect();
+            var stop = _streamer.ShutdownAsync(TimeSpan.FromSeconds(5));
+            yield return WaitFor(() => stop.IsCompleted);
+            _streamer.Dispose();
+            yield return null; // the receive loop's continuation
+
+            Assert.AreEqual(1, Count("connection:open"));
+            Assert.AreEqual(1, Count("connection:closed"));
+            AssertNoRoutineConsoleLines();
+        }
+
+        [UnityTest]
+        public IEnumerator ServerClose_ThenDispose_IsOneClosedEntry()
+        {
+            yield return Connect();
+            _ = _server.CloseAsync(0, WebSocketCloseStatus.NormalClosure, "bye");
+            yield return WaitFor(() => Count("connection:closed") == 1);
+            _streamer.Dispose();
+
+            Assert.AreEqual(1, Count("connection:closed"));
+            AssertNoRoutineConsoleLines();
+        }
+
+        [UnityTest]
+        public IEnumerator Reconnect_ClosesThePreviousConnectionsEntry()
+        {
+            yield return Connect();
+            yield return Connect();
+            Assert.AreEqual(2, Count("connection:open"));
+            Assert.AreEqual(1, Count("connection:closed"));
+
+            _streamer.Dispose();
+            Assert.AreEqual(2, Count("connection:closed"));
+        }
+
+        [Test]
+        public void NeverConnected_HasNoClosedEntry()
+        {
+            _streamer.Dispose();
+            Assert.AreEqual(0, _audit.Count);
         }
 
         [Test]

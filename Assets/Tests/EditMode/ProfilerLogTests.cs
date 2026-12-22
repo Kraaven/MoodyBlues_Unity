@@ -187,7 +187,7 @@ namespace MoodyBlues.Tests
                 "created:prefab:X", "created:clone:X", "created:untracked:X", "created:extra:X", "created:new GameObject",
                 "tracking:structure:X", "tracking:ids", "tracking:clamp", "tracking:promotion", "parent:untracked",
                 "destroyed:unhooked", "destroyed:poll:3", "replaced:3", "parent:poll:3", "active:poll:3",
-                "move:drift:3", "move:range:3", "move:untracked:X", "setup:assembly:X",
+                "move:drift:3", "move:range:3", "move:untracked:X", "setup:assembly:X", "connection:open", "connection:closed",
             };
             foreach (string key in keys)
             {
