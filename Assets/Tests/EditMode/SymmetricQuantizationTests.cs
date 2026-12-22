@@ -197,7 +197,7 @@ namespace MoodyBlues.Tests
             // (measured: 3), after which the object is strictly silent.
             var data = new TransformData
             {
-                ObjectId = 1, SendTrue = true,
+                ObjectId = 1, SendTrue = true, PositionChanged = true, RotationChanged = true, ScaleChanged = true,
                 currentPosition = p, currentRotation = r, currentScale = s,
                 previousPosition = p, previousRotation = r, previousScale = s,
             };

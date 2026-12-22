@@ -85,6 +85,7 @@ namespace MoodyBlues.Tests
             Encode(d =>
             {
                 d.SendTrue = true;
+                d.PositionChanged = d.RotationChanged = d.ScaleChanged = true;
                 d.currentScale = Vector3.one;
                 return d;
             }, out byte eventType);
@@ -98,6 +99,7 @@ namespace MoodyBlues.Tests
             Encode(d =>
             {
                 d.SendTrue = true;
+                d.PositionChanged = d.RotationChanged = d.ScaleChanged = true;
                 d.currentScale = new Vector3(1f, 2f, 3f);
                 return d;
             }, out byte eventType);

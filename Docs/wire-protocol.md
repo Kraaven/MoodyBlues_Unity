@@ -140,7 +140,7 @@ IDs are assigned two ways:
 
 1. **Initial scene walk**, once, in the `Awake` of `MoodyBluesSessionManager` (`SceneWalk`), which
    runs before every other script's `Awake` (Section 13.1). The client depth-first-walks every
-   root GameObject of the active scene and assigns the next ID to **every** Transform it visits,
+   root GameObject of the session manager's own scene (not necessarily the active one) and assigns the next ID to **every** Transform it visits,
    static or not. This includes the prefab templates (Section 6.6), which are reserved IDs with
    no live object behind them. A scene whose walk holds more than 65535 nodes is not recorded at
    all (and its export is refused). Two subtrees are skipped because they exist in only one of Editor
@@ -438,20 +438,20 @@ which is the scene export's pose unless the snapshot re-sent it.
 2. **Reactivated objects.** Hidden objects are not polled, so the client cannot know whether one
    moved while hidden and cannot trust its stale baseline. On reactivation it compares the current
    transform against the last sent value (change gate, Section 9.1) and, only if they differ, emits `ShowObject` immediately
-   followed by an absolute event in the same batch (position, rotation and scale together:
-   `TrueTransform`, or `TruePositionRotationUniformScale` for a uniform scale). If it did not move,
-   only `ShowObject` is sent.
+   followed by an absolute event in the same batch covering only the properties that changed, so an
+   unchanged value outside the range is not clamped. If it did not move, only `ShowObject` is sent.
 3. **Range overflow (promotion).** If a delta cannot be represented in its range, the whole event
    is promoted to the `True*` variant covering the same properties, rather than clamped. See
    Section 10.2 -- this is a correctness requirement, not an optimisation.
 4. **Recovery from dropped events or a reconnect.** If the client had to drop or refuse events
    (Section 8.4), or the connection was re-established (a completed send is not a delivered one),
    the delta chain is broken for every affected object and lifecycle events may be missing too. So
-   every resync re-sends absolute transforms for all tracked objects and the session's lifecycle
-   state (Section 8.6), once the socket is healthy again (never while it is down: the request
-   waits).
-5. **Start-of-recording snapshot.** Objects that moved since the scene loaded get one
-   `TrueTransform` at the start of each recording (Section 8.5).
+   every resync re-sends, as absolute values, what this recording has sent or seen change, and the
+   session's lifecycle state (Section 8.6), once the socket is healthy again (never while it is
+   down: the request waits). A position, rotation or scale never sent in this recording is still as
+   the export or the spawn describes it, and is not sent.
+5. **Start-of-recording snapshot.** Objects that moved since the scene loaded get one absolute
+   event, covering what changed, at the start of each recording (Section 8.5).
 
 **Rotation has a three-rung ladder: single-axis (2 bytes), drop-W (3 bytes), absolute.** For a
 changed rotation delta `d` (hemisphere forced to w >= 0), the client takes the axis with the
@@ -695,7 +695,8 @@ nothing unsent is released), and otherwise makes room as follows. It never throw
 
 Either way the loss breaks the `Delta*` chain for every affected object (a dropped event may have
 been any object's delta, and a refused one leaves the sender's baseline ahead of what the receiver
-holds). The client therefore re-sends absolute transforms for all tracked objects once the socket
+holds). The client therefore re-sends the absolute values of everything the recording has sent or
+seen change once the socket
 recovers (Section 6.5, case 4), which re-anchors everything the gap desynchronised. The first loss
 in a session is logged once.
 
@@ -760,8 +761,9 @@ by, in this order:
 3. `DeleteObject` for every object tracked at load that no longer exists -- topmost only, as in
    Section 10.1 -- and for spawn children destroyed since they spawned. Template IDs (Section
    6.6) are not objects and are never deleted.
-4. An absolute event (`TrueTransform`, or `TruePositionRotationUniformScale` for a uniform scale)
-   for objects tracked at load whose local transform has changed, by the change gate of Section
+4. An absolute event, covering only the properties that changed (all three are `TrueTransform`, or
+   `TruePositionRotationUniformScale` for a uniform scale), for objects tracked at load whose local
+   transform has changed, by the change gate of Section
    9.1 (objects reparented in step 2 already carried theirs).
 5. `ShowObject` / `HideObject` for objects tracked at load whose active state changed, and
    `HideObject` for inactive spawn roots.
@@ -784,7 +786,8 @@ aborts the socket. Every reconnect sends `BeginSession` first
 and then asks for a resync, taken by the next capture tick once connected. Dropped events
 (Section 8.4) ask for the same resync, since they can lose lifecycle events too:
 
-- absolute transforms for every tracked object, and
+- the absolute values of every position, rotation and scale this recording has sent or seen change
+  (including one that is back where it started; nothing for an object it never sent), and
 - the session's lifecycle state again, in snapshot order: `InstantiateObject` for every live spawn
   (the backend ignores a repeat of a known id and template whole, and creates one it never got),
   `ReparentObject` for every spawn and every object reparented this session (absolute pose and
@@ -1095,6 +1098,11 @@ that randomises positions or spawns and destroys in `Awake` or `Start` cannot ch
 before it run in the `Start` of `MoodyBluesTickDriver`, a component the manager adds to its own
 GameObject, ordered at 1000 so it runs after every other script's `Start`.
 
+Only one recorder is active at a time. A session manager that wakes while another is active walks
+its own scene the same way but records nothing and sends no handshake; it takes over when the
+active one is destroyed, so a scene change in which the new scene's `Awake` runs before the old
+scene's `OnDestroy` still records the new scene.
+
 ```
 POST {BackendBaseUrl}/handshake
 Content-Type: application/json
@@ -1144,7 +1152,9 @@ shows it, set once for the whole Unity project in *MoodyBlues > Settings* (Proje
 stored as `MOODYBLUES_RECORD_KEY` in the project's `.env` file (an environment variable of the same name wins). The Editor
 reads the `.env` directly (the nearest one searching upward from the project folder, never one
 in the home folder); before a Player build a generated asset holds the record key and is deleted after the
-build, so builds carry it. It is copied from the project's page in the
+build, so builds carry it. A WebGL build gets none, nor does a build in which no built scene (and no
+prefab under `Resources`) has a recorder with recording switched on. WebGL players do not record at
+all. It is copied from the project's page in the
 dashboard and has the form
 
 ```
@@ -1202,9 +1212,9 @@ sceneHash = SHA-256( "format:" + ExportFormatVersion + "\n" +
                      "structure:" + structuralHash )     lowercase hex
 ```
 
-**Export format version** (`SceneHasher.ExportFormatVersion`, now 3). A constant describing what the
+**Export format version** (`SceneHasher.ExportFormatVersion`, now 4). A constant describing what the
 export contains. It is bumped whenever the export gains or changes data (v2: lightmaps, per-node
-lighting extras and the `MOODYBLUES_scene` extension, Section 13.3; v3: per-renderer shadow flags and the subtractive shadow colour and distance), so a client that exports more
+lighting extras and the `MOODYBLUES_scene` extension, Section 13.3; v3: per-renderer shadow flags and the subtractive shadow colour and distance; v4: the meshes of disabled renderers and of lower LOD levels are left out), so a client that exports more
 produces new scene versions instead of matching the older, poorer `.glb` the backend already holds
 for an unchanged scene.
 
@@ -1220,7 +1230,7 @@ Player without a baked value logs a warning and uses an empty string.
 **Structural hash** (`SceneHasher.ComputeStructuralHash`), over the same object set and order as
 the initial walk, so both sides agree on ordering without communicating it:
 
-1. UTF-8 of the active scene's name, then one `0x00`.
+1. UTF-8 of the name of the session manager's scene, then one `0x00`.
 2. For every ObjectID in walk order, **except UI**: an object with a `RectTransform`, or anywhere
    under one, is skipped entirely (path, ID and pose). It is still walked, keeps its ObjectID and
    counts for sibling indices, so UI placed before other objects still shifts their IDs. UI is left
@@ -1253,7 +1263,8 @@ a build's handshake asks for.
 ### 13.3 Scene export (glTF)
 
 `SceneGltfExporter` writes the scene as a self-contained `.glb`. It runs only in the Unity Editor
-(it lives in the `MoodyBlues.EditorTools` assembly, so UnityGLTF is not part of builds), in two
+(it lives in the `MoodyBlues.EditorTools` assembly, which is not part of builds; UnityGLTF's own
+runtime assemblies are included in builds like those of any installed package), in two
 ways:
 
 - **Export Scene on Build** (default on, per scene config). Before a Player build, the Editor opens
@@ -1264,8 +1275,8 @@ ways:
   instead and reserves the same IDs), assigns IDs with the same walk, exports, deletes the
   templates and restores the scenes that were open. The export is saved under
   `Library/MoodyBlues/Exports/` and uploaded, with the upload key, if the backend lacks that
-  version (the upload runs in the background and finishes after the build returns; the scene check
-  has a 30 s deadline). Each saved export is `Library/MoodyBlues/Exports/{sceneId}_{first 16 hash
+  version (the upload runs in the background and finishes after the build returns; in batch mode
+  the build waits for it, for at most 10 minutes; the scene check has a 30 s deadline). Each saved export is `Library/MoodyBlues/Exports/{sceneId}_{first 16 hash
   chars}.glb` plus a `.json` with the scene id, hash, path, name and time, and is deleted once the
   backend holds that version. The export refuses to run (a warning, nothing exported) while any
   open scene has unsaved changes, and skips a scene with more than 65535 nodes. A failure only
@@ -1283,6 +1294,10 @@ Export rules:
   true` (inactive objects and the template library are part of the scene), camera-based layer
   culling off and animation export off. EditorOnly objects and the scene-identity holder are not
   exported.
+- A disabled `MeshRenderer` or `SkinnedMeshRenderer` contributes no mesh, and of an enabled
+  `LODGroup` only LOD0's renderers do. Their nodes are still exported, with their `objectId`, extras
+  and children; `shadowCasting`, `receiveShadows` and `lightmap` are left off them. Inactive objects
+  keep their meshes, because they can be shown later.
 - `SceneGltfExporter` writes `node.extras` on every exported node (through `ObjectIdExportPlugin`,
   the UnityGLTF hook that calls it):
   - `objectId` (ushort) -- **a decoder MUST key off this, never node index or name**;

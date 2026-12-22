@@ -70,27 +70,33 @@ namespace MoodyBlues.Tests.PlayMode
         }
 
         [UnityTest]
-        public IEnumerator CaptureTick_AfterAReconnect_SendsEveryObjectAbsolute()
+        public IEnumerator CaptureTick_AfterAReconnect_SendsChangedObjectsAbsolute()
         {
             _server = new LoopbackServer();
             _connected = new MoodyBluesStreamer(_server.Uri, "t", 40f);
             yield return Connect();
 
-            BuildScene(3);
+            GameObject[] objects = BuildScene(3);
             yield return null;
             Manager.AttachStreamerForTests(_connected);
             yield return null;
             Manager.CaptureTickForTests();
             Assert.AreEqual(0, _connected.PeekBufferedForTests().Length, "nothing moved, so a normal tick sends nothing");
+            foreach (GameObject o in objects) o.transform.localPosition = new Vector3(1f, 0f, 0f);
+            Manager.CaptureTickForTests();
+            int before = _connected.PeekBufferedForTests().Length;
 
             yield return Connect(); // what the reconnect loop does
             Manager.CaptureTickForTests();
 
-            byte[] bytes = _connected.PeekBufferedForTests();
+            byte[] all = _connected.PeekBufferedForTests();
+            var bytes = new byte[all.Length - before];
+            Array.Copy(all, before, bytes, 0, bytes.Length);
             Assert.Greater(bytes.Length, Serializer.TimeStampSize);
             int at = SkipTimeStamps(bytes);
             var absolute = new HashSet<byte>
             {
+                (byte)Serializer.EventType.TruePosition,
                 (byte)Serializer.EventType.TrueTransform, (byte)Serializer.EventType.TruePositionRotationUniformScale,
                 (byte)Serializer.EventType.ReparentObject, (byte)Serializer.EventType.DeleteObject,
             };
